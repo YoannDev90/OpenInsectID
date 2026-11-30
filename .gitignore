@@ -32,4 +32,4 @@ PLAN.md
 .openhands/
 
 # Export artifacts (local runs of notebook 03)
-export/
+/export/
