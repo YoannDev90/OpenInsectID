@@ -316,6 +316,11 @@ def test_sampling_index_rows_and_errors(tmp_path):
     with pytest.raises(FileNotFoundError, match="sample"):
         empty.rows_for(10)
 
+    lru = SamplingIndex(census_path, parts, part_size=2, max_cached_parts=1)
+    lru.rows_for(10)
+    lru.rows_for(12)
+    assert list(lru._cache) == [2]  # the first part was evicted
+
 
 def test_run_sample_retries_failed_species_within_part(tmp_path):
     """One transient failure must not sink a whole 500-species part."""
@@ -462,6 +467,10 @@ def test_prepare_image_downscales_to_keeping_quality_floor():
     # Already at the floor on the short side: keep the long side as-is.
     out = prepare_image(_jpeg(600, 224), cfg)
     assert Image.open(BytesIO(out)).size == (600, 224)
+    # Large JPEG: draft() decodes at a reduced scale, but the stored size is
+    # still the same as a full decode.
+    out = prepare_image(_jpeg(1200, 900), cfg)
+    assert Image.open(BytesIO(out)).size == (320, 240)
     # Stored bytes survive as a decodable JPEG above min_bytes.
     img = Image.open(BytesIO(out))
     assert img.format == "JPEG" and img.mode == "RGB"
@@ -515,6 +524,79 @@ def test_download_caps_per_species_and_skips_when_full(tmp_path):
     stats = run_async(run_download(cfg, root, keys, index, fetch))
     assert stats["ok"] == 0 and stats["skipped_full"] == 3
     assert len(calls) == n_calls
+
+
+def test_download_prefers_bulk_hosts(tmp_path):
+    """iNaturalist S3 fills the cap; e-butterfly is never contacted."""
+    cfg = _cfg(max_images_per_species=2)
+    rows = [
+        {
+            "species_key": 10,
+            "url": f"https://inaturalist-open-data.s3.amazonaws.com/photos/{i}/original.jpg",
+            "order": "Coleoptera", "family": "Carabidae",
+            "genus": "Carabus", "species": "Carabus sp10",
+        }
+        for i in range(2)
+    ] + [
+        {
+            "species_key": 10,
+            "url": f"https://www.e-butterfly.org/attachments/observations/med/{i}.jpg",
+            "order": "Coleoptera", "family": "Carabidae",
+            "genus": "Carabus", "species": "Carabus sp10",
+        }
+        for i in range(2)
+    ]
+
+    class Index:
+        def rows_for(self, key):
+            return rows
+
+    calls: list[str] = []
+
+    async def fetch(url):
+        calls.append(url)
+        return _jpeg(seed=zlib.crc32(url.encode()))
+
+    stats = run_async(run_download(cfg, tmp_path / "shard", [10], Index(), fetch))
+    assert stats["ok"] == 2
+    assert len(calls) == 2
+    assert all("inaturalist-open-data.s3.amazonaws.com" in u for u in calls)
+
+
+def test_download_retries_original_when_medium_fails_curation(tmp_path):
+    cfg = _cfg(max_images_per_species=1)
+    url = "https://inaturalist-open-data.s3.amazonaws.com/photos/1/original.jpg"
+    rows = [{
+        "species_key": 10, "url": url,
+        "order": "Coleoptera", "family": "Carabidae",
+        "genus": "Carabus", "species": "Carabus sp10",
+    }]
+
+    class Index:
+        def rows_for(self, key):
+            return rows
+
+    calls = {"medium": 0, "original": 0}
+
+    async def fetch(url):
+        calls["medium"] += 1
+        return _jpeg(500, 167)  # 3:1 medium: short side < 224 floor
+
+    async def fetch_original(url):
+        calls["original"] += 1
+        return _jpeg(900, 300)
+
+    stats = run_async(
+        run_download(
+            cfg, tmp_path / "shard", [10], Index(), fetch,
+            fetch_original=fetch_original,
+        )
+    )
+    assert stats["ok"] == 1
+    assert stats["original_fallbacks"] == 1
+    assert calls == {"medium": 1, "original": 1}
+    d = tmp_path / "shard" / "Coleoptera" / "Carabidae" / "Carabus" / "Carabus sp10"
+    assert Image.open(next(d.glob("*.jpg"))).size == (672, 224)
 
 
 def test_download_stops_on_byte_guard(tmp_path):

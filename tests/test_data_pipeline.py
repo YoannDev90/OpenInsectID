@@ -299,3 +299,86 @@ def test_gbif_query_repeats_basis_of_record():
     assert all("," not in v for v in bor)
     assert ("classKey", "216") in q
     assert ("limit", "300") in q
+
+
+# ------------------------------------------------------ downloader optimization
+
+def test_inaturalist_urls_use_open_data_medium():
+    from src.data_pipeline.downloader import optimized_image_url
+
+    s3 = "https://inaturalist-open-data.s3.amazonaws.com/photos/604651399/original.jpg"
+    assert optimized_image_url(s3).endswith("/photos/604651399/medium.jpg")
+    static = "https://static.inaturalist.org/photos/604651399/large.jpeg"
+    assert optimized_image_url(static) == (
+        "https://inaturalist-open-data.s3.amazonaws.com/photos/604651399/medium.jpeg"
+    )
+    # Already-small renditions and unrelated hosts stay untouched.
+    small = "https://inaturalist-open-data.s3.amazonaws.com/photos/1/small.jpg"
+    assert optimized_image_url(small) == small
+    other = "https://www.e-butterfly.org/attachments/observations/med/x.jpg"
+    assert optimized_image_url(other) == other
+
+
+def test_bulk_hosts_get_a_higher_rate_limit_and_priority():
+    from src.data_pipeline.downloader import (
+        DEFAULT_HOST_RPS,
+        INAT_S3_HOST,
+        ImageDownloader,
+        host_priority,
+    )
+
+    dl = ImageDownloader(DownloadConfig())
+    s3_limiter = dl._limiter(f"https://{INAT_S3_HOST}/photos/1/medium.jpg")
+    eb_limiter = dl._limiter("https://www.e-butterfly.org/attachments/observations/med/x.jpg")
+    assert s3_limiter.interval < eb_limiter.interval
+    assert DEFAULT_HOST_RPS[INAT_S3_HOST] >= 32
+    assert host_priority(f"https://{INAT_S3_HOST}/photos/1/medium.jpg") < host_priority(
+        "https://www.e-butterfly.org/attachments/observations/med/x.jpg"
+    )
+
+
+class _Resp:
+    def __init__(self, status: int, data: bytes = b"", headers=None):
+        self.status = status
+        self._data = data
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def read(self):
+        return self._data
+
+
+class _Session:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls: list[str] = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        return self.responses.pop(0)
+
+
+def test_permanent_4xx_is_not_retried():
+    from src.data_pipeline._compat import run_async
+
+    dl = ImageDownloader(DownloadConfig(min_bytes=1, max_retries=3))
+    session = _Session([_Resp(404)])
+    assert run_async(dl.fetch(session, "https://example.org/missing.jpg")) is None
+    assert len(session.calls) == 1
+    assert dl._results.http_4xx == 1
+
+
+def test_medium_404_falls_back_to_original_url():
+    from src.data_pipeline._compat import run_async
+
+    dl = ImageDownloader(DownloadConfig(min_bytes=1, max_retries=1))
+    original = "https://inaturalist-open-data.s3.amazonaws.com/photos/1/original.jpg"
+    session = _Session([_Resp(404), _Resp(200, b"x" * 2048)])
+    assert run_async(dl.fetch(session, original)) == b"x" * 2048
+    assert session.calls[0].endswith("/medium.jpg")
+    assert session.calls[1] == original

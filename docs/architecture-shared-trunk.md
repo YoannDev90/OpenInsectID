@@ -257,6 +257,12 @@ Data-side consequences of the chosen scale (drives the data-phase flags):
 | GBIF sampling requests | 40k (1/species) | ~2-3 h at polite rate -> 1-2 runs; load-dependent 429s absorbed by AIMD pacing + patient retries (v4 died on the first throttle storm) |
 | Training (T4, batch 128, ~400-600 img/s measured target) | ~3-4 h/epoch @ 6 M images, ~1.5x with mixup | **10-12 epochs = 45-70 h GPU** vs ~30 h quota (6 x 5 h) |
 
+The download estimate assumes host-aware pacing: iNaturalist's open-data S3
+(about half of GBIF insect media) is bulk storage (64 req/s) and serves
+`medium.jpg` (500 px) instead of 2-3 MB originals; only small publishers keep a
+4 req/s cap. For metadata, prefer one GBIF DwC-A download over 40k per-species
+search requests (`scripts/gbif_bulk.py`).
+
 GPU budget is the binding constraint. Mitigations to validate with a throughput
 probe on the first real tranche (actual img/s decides):
 

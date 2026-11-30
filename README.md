@@ -70,7 +70,7 @@ src/
   export/              # trunk+heads ONNX, INT8 PTQ, TFLite conversion
 notebooks/             # runnable Kaggle entry points (data → train → export)
 tests/                 # unit tests covering all of the above
-scripts/               # notebook generator
+scripts/               # notebook generator + GBIF bulk downloader
 ```
 
 ## Backbones
@@ -123,6 +123,26 @@ sampling), `open-insect-id-v2-data-00..11` (image shards) and
 `open-insect-id-v2-manifest` (per-shard manifest parts + the merged training
 manifest), all published by `01` depending on its `PHASE`. Notebook `02`
 consumes the manifest + shards, `03` the checkpoints.
+
+### Bulk GBIF metadata (large campaigns)
+
+Paging `/occurrence/search` once per species is the wrong tool at 40k species:
+GBIF rate-limits it and the sampling phase alone can take days. Request one
+asynchronous Darwin Core Archive instead, then join `occurrence.txt` and
+`multimedia.txt` locally:
+
+```bash
+export GBIF_USER=... GBIF_PASSWORD=... GBIF_EMAIL=...
+python scripts/gbif_bulk.py --out data/candidates.parquet
+```
+
+The output has one row per image candidate (`gbif_id`, lineage, `url`,
+`license`, `rights_holder`, `creator`, `host`). GBIF does not host the image
+bytes, so the downloader still fetches them from the publishers — but with
+host-aware limits: iNaturalist's open-data S3 is treated as bulk storage
+(64 req/s) and `original.jpg` is rewritten to the 500-px `medium.jpg`
+(~13x less bandwidth for a 320-px target). Small publisher sites keep a
+politeness cap, and permanent 4xx responses are not retried.
 
 Training is **resumable**: `02` checkpoints model + optimizer every 5 epochs
 (`checkpoints/last.pt`, also pushed to the checkpoints dataset) and stops

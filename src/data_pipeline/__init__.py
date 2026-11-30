@@ -3,6 +3,14 @@ download, and automated curation (sections 1 and 2 of the plan).
 """
 
 from .gbif import GBIFExtractor, GBIFConfig, TaxonLineage
+from .gbif_bulk import (
+    GBIFDownloadConfig,
+    build_predicate,
+    download_archive,
+    parse_dwca_candidates,
+    request_download,
+    wait_for_download,
+)
 from .spatial import SpatialProcessor, H3Config
 from .downloader import ImageDownloader, DownloadConfig
 from .curation import CurationConfig, curate_image, curate_directory
@@ -20,6 +28,12 @@ __all__ = [
     "GBIFExtractor",
     "GBIFConfig",
     "TaxonLineage",
+    "GBIFDownloadConfig",
+    "build_predicate",
+    "request_download",
+    "wait_for_download",
+    "download_archive",
+    "parse_dwca_candidates",
     "SpatialProcessor",
     "H3Config",
     "ImageDownloader",

@@ -31,11 +31,18 @@ spatial:
   min_occurrences_per_cell: 3
 
 images:
-  # Async downloader
-  concurrency: 8
-  per_domain_rps: 2.0
+  # Async downloader. Object storage/CDNs get their own limits; small
+  # publisher websites keep the conservative per_domain_rps fallback.
+  concurrency: 64
+  per_domain_rps: 4.0
+  host_rps:
+    inaturalist-open-data.s3.amazonaws.com: 64.0
+    live.staticflickr.com: 16.0
+    static.inaturalist.org: 8.0
+    www.e-butterfly.org: 4.0
+  prefer_medium: true  # iNaturalist 500-px medium instead of 2048-px original
   max_retries: 3
-  timeout: 30.0
+  timeout: 15.0
   # Stored as data/raw/{order}/{family}/{genus}/{species}/{hash}.jpg
   raw_root: "data/raw"
 

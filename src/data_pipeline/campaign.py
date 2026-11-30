@@ -28,7 +28,7 @@ import asyncio
 import hashlib
 import logging
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,7 +36,13 @@ import polars as pl
 
 from ._compat import run_async
 from .curation import CurationConfig
-from .downloader import DownloadConfig, ImageDownloader
+from .downloader import (
+    DEFAULT_HOST_RPS,
+    DownloadConfig,
+    ImageDownloader,
+    host_priority,
+    optimized_image_url,
+)
 from .gbif import GBIF_SEARCH_URL, GBIFConfig, GBIFExtractor
 
 log = logging.getLogger(__name__)
@@ -88,8 +94,13 @@ class CampaignConfig:
     max_images_per_species: int = 150
     image_size: int = 320  # stored long side; the 224-px quality floor wins
     jpeg_quality: int = 85
-    download_concurrency: int = 32  # image fetches in flight (global)
+    download_concurrency: int = 64  # image fetches in flight (global)
     species_concurrency: int = 16  # species worked on in parallel
+    per_domain_rps: float = 4.0  # fallback for small publishers
+    host_rps: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_HOST_RPS))
+    download_timeout: float = 15.0
+    download_max_retries: int = 3
+    prefer_medium_images: bool = True
     sample_concurrency: int = 8  # GBIF sample requests in flight
     request_interval: float = 0.15  # min seconds between GBIF request starts
     max_shard_bytes: int = 18 * 1024**3  # /kaggle/working guard (20 GB cap)
@@ -511,18 +522,25 @@ def sample_sync(
 
 
 class SamplingIndex:
-    """Lazy access to sampled candidate rows, one part file cached at a time.
+    """Lazy access to sampled candidate rows, with a small part LRU.
 
-    A shard covers a contiguous census range, so part access is sequential
-    and the cache never needs more than the current part.
+    Workers process contiguous species but can straddle a part boundary; a
+    single-entry cache would then reload a 500-species parquet on every call.
     """
 
-    def __init__(self, census_path: str | Path, parts_dir: str | Path, part_size: int = 500):
+    def __init__(
+        self,
+        census_path: str | Path,
+        parts_dir: str | Path,
+        part_size: int = 500,
+        max_cached_parts: int = 3,
+    ):
         self.keys = pl.read_parquet(census_path)["species_key"].to_list()
         self.pos = {k: i for i, k in enumerate(self.keys)}
         self.parts_dir = Path(parts_dir)
         self.part_size = part_size
-        self._cache: dict[int, dict[int, list[dict]]] = {}
+        self.max_cached_parts = max(1, max_cached_parts)
+        self._cache: OrderedDict[int, dict[int, list[dict]]] = OrderedDict()
 
     def rows_for(self, species_key: int) -> list[dict]:
         if species_key not in self.pos:
@@ -537,7 +555,11 @@ class SamplingIndex:
             grouped: dict[int, list[dict]] = defaultdict(list)
             for row in pl.read_parquet(path).to_dicts():
                 grouped[row["species_key"]].append(row)
-            self._cache = {start: grouped}  # single-part cache: shards are contiguous
+            self._cache[start] = grouped
+            while len(self._cache) > self.max_cached_parts:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(start)
         return self._cache[start].get(species_key, [])
 
 
@@ -558,10 +580,9 @@ def prepare_image(data: bytes, cfg: CampaignConfig) -> bytes | None:
 
     try:
         img = Image.open(BytesIO(data))
-        img.load()
+        w, h = img.size
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         return None
-    w, h = img.size
     cur = cfg.curation
     if min(w, h) < cur.min_resolution:
         return None
@@ -569,10 +590,31 @@ def prepare_image(data: bytes, cfg: CampaignConfig) -> bytes | None:
     if ratio > cur.max_aspect_ratio:
         return None
     if cfg.image_size and max(w, h) > cfg.image_size:
+        # JPEG decoders can emit a 1/2, 1/4 or 1/8 decode directly. Keep at
+        # least 2x the curation floor so the decoded short side never forces
+        # an upscale back to 224 px.
+        if img.format == "JPEG" and min(w, h) >= 2 * cur.min_resolution:
+            try:
+                img.draft("RGB", (max(cfg.image_size, 2 * cur.min_resolution),) * 2)
+                if min(img.size) < cur.min_resolution:
+                    img = Image.open(BytesIO(data))
+            except (OSError, ValueError):
+                img = Image.open(BytesIO(data))
+        try:
+            img.load()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+            return None
+        w, h = img.size
         s = cfg.image_size / max(w, h)
         if min(w, h) * s < cur.min_resolution:
             s = cur.min_resolution / min(w, h)  # curation guarantees <= 1
-        img = img.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+        resample = Image.Resampling.BOX if s < 0.5 else Image.Resampling.LANCZOS
+        img = img.resize((max(1, round(w * s)), max(1, round(h * s))), resample)
+    else:
+        try:
+            img.load()
+        except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+            return None
     if img.mode != "RGB":
         try:
             img = img.convert("RGB")
@@ -625,6 +667,7 @@ async def _download_species(
     guard: _Guard,
     stats: dict,
     now,
+    fetch_original=None,
 ) -> bool:
     """Download one species up to the cap. True = species is complete."""
     rows = index.rows_for(species_key)
@@ -656,34 +699,61 @@ async def _download_species(
         nonlocal saved
         if stop.is_set() or guard.expired() or saved >= need:
             return
-        async with sem:
-            if stop.is_set() or saved >= need:
-                return  # cap reached while queued: no network spent
-            data = await fetch(url)
-        if data is None:
-            stats["failed"] += 1
-            return
-        out = await asyncio.to_thread(prepare_image, data, cfg)
-        if out is None:
-            stats["rejected"] += 1
-            return
-        digest = hashlib.sha256(out).hexdigest()
-        dest = species_dir / f"{digest}.jpg"
-        if dest.exists():
-            stats["duplicate"] += 1
-            return
-        if saved >= need:
-            return  # the cap filled meanwhile (no await below this line)
-        species_dir.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(dest.name + ".tmp")
-        tmp.write_bytes(out)
-        tmp.replace(dest)
-        saved += 1
-        stats["ok"] += 1
-        if not guard.add_bytes(len(out)):
-            stop.set()
+        try:
+            async with sem:
+                if stop.is_set() or saved >= need:
+                    return  # cap reached while queued: no network spent
+                data = await fetch(url)
+            if data is None:
+                stats["failed"] += 1
+                return
+            out = await asyncio.to_thread(prepare_image, data, cfg)
+            if (
+                out is None
+                and fetch_original is not None
+                and optimized_image_url(url, cfg.prefer_medium_images) != url
+            ):
+                # The 500-px rendition can be too narrow for the 224-px floor
+                # (wide images); fall back to the original before giving up.
+                async with sem:
+                    data = await fetch_original(url)
+                if data is not None:
+                    out = await asyncio.to_thread(prepare_image, data, cfg)
+                    if out is not None:
+                        stats["original_fallbacks"] += 1
+            if out is None:
+                stats["rejected"] += 1
+                return
+            digest = hashlib.sha256(out).hexdigest()
+            dest = species_dir / f"{digest}.jpg"
+            if dest.exists():
+                stats["duplicate"] += 1
+                return
+            if saved >= need:
+                return  # the cap filled meanwhile (no await below this line)
+            species_dir.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            tmp.write_bytes(out)
+            tmp.replace(dest)
+            saved += 1
+            stats["ok"] += 1
+            if not guard.add_bytes(len(out)):
+                stop.set()
+        except Exception as e:  # noqa: BLE001 - one bad URL must not kill the shard
+            stats["errors"] += 1
+            log.debug("image failed for species %s: %r", species_key, e)
 
-    await asyncio.gather(*(one(r["url"]) for r in rows))
+    # Bulk hosts first: on most species iNaturalist S3 alone fills the cap,
+    # so the slow e-butterfly/museum hosts are never touched.
+    urls = sorted({r["url"] for r in rows}, key=lambda u: (host_priority(u), u))
+    for priority in sorted({host_priority(u) for u in urls}):
+        if stop.is_set() or guard.expired() or saved >= need:
+            break
+        group = [u for u in urls if host_priority(u) == priority]
+        while group and saved < need and not stop.is_set() and not guard.expired():
+            batch = group[: max(1, need - saved)]
+            group = group[len(batch):]
+            await asyncio.gather(*(one(u) for u in batch))
     return not guard.expired()
 
 
@@ -698,12 +768,14 @@ async def run_download(
     flush_every_min: float = 0.0,
     on_flush=None,
     now=None,
+    fetch_original=None,
 ) -> dict:
     """Fill one shard: every species up to its cap, resumably.
 
     ``fetch(url) -> bytes | None`` is already rate-limited/retried. Stops
     cleanly on the wall-clock budget or the working-dir byte guard; unvisited
-    species stay queued for the next run.
+    species stay queued for the next run. ``fetch_original`` is used only when
+    an optimized iNaturalist rendition fails curation.
 
     If *flush_every_min* > 0, *on_flush* is called between species at most
     that often (via ``asyncio.to_thread`` so downloads keep progressing).
@@ -721,7 +793,7 @@ async def run_download(
     stats = {
         "ok": 0, "failed": 0, "rejected": 0, "duplicate": 0,
         "skipped_full": 0, "species_done": 0, "bytes": 0, "stop": "",
-        "flushes": 0,
+        "flushes": 0, "errors": 0, "original_fallbacks": 0,
     }
     queue: asyncio.Queue[int] = asyncio.Queue()
     for k in species_keys:
@@ -738,7 +810,8 @@ async def run_download(
             except asyncio.QueueEmpty:
                 return
             done = await _download_species(
-                cfg, root, key, index, fetch, sem, stop, guard, stats, now
+                cfg, root, key, index, fetch, sem, stop, guard, stats, now,
+                fetch_original=fetch_original,
             )
             if done:
                 stats["species_done"] += 1
@@ -784,19 +857,28 @@ def download_sync(
             dl = ImageDownloader(
                 DownloadConfig(
                     concurrency=cfg.download_concurrency,
+                    per_domain_rps=cfg.per_domain_rps,
+                    host_rps=dict(cfg.host_rps),
+                    timeout=cfg.download_timeout,
+                    max_retries=cfg.download_max_retries,
                     min_bytes=cfg.curation.min_bytes,
                     raw_root=str(shard_dir),
+                    prefer_medium=cfg.prefer_medium_images,
                 )
             )
 
             async def fetch(url: str) -> bytes | None:
                 return await dl.fetch(session, url)
 
+            async def fetch_original(url: str) -> bytes | None:
+                return await dl.fetch(session, url, original=True)
+
             return await run_download(
                 cfg, shard_dir, species_keys, index, fetch,
                 budget_min=budget_min,
                 flush_every_min=flush_every_min,
                 on_flush=on_flush,
+                fetch_original=fetch_original,
             )
 
     return run_async(go())
