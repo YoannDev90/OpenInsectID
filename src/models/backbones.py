@@ -176,13 +176,24 @@ class TimmBackbone(nn.Module):
                 "Loading a timm backbone requires the 'timm' package: "
                 "pip install timm"
             ) from e
+        # A trunk must return pooled features, not classifier logits.
+        kwargs["num_classes"] = 0
         self.model = timm.create_model(name, pretrained=pretrained, **kwargs)
-        self.out_channels = int(getattr(self.model, "num_features", 0)) or int(
-            self.model.head.in_features
-        )
+        self.out_channels = int(getattr(self.model, "num_features", 0))
+        if self.out_channels <= 0:
+            raise ValueError(
+                f"timm model '{name}' exposes no num_features; "
+                "cannot use it as a feature trunk"
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.model(x)
+        features = self.model(x)
+        if features.dim() != 2:
+            raise RuntimeError(
+                "timm backbone did not return pooled (B, D) features; "
+                "check that num_classes=0 is supported"
+            )
+        return features
 
 
 def build_backbone(name: str = "mnv4_small", width_mult: float = 1.0, **kwargs):

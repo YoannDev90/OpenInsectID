@@ -9,6 +9,7 @@ from src.training.losses import (
     TaxonomicCostMatrix,
     CombinedTaxonomicLoss,
 )
+from src.training.distillation import DistillationLoss, FeatureDistillationLoss
 
 
 def _random_logits_targets(B, classes, seed=0):
@@ -102,3 +103,42 @@ def test_combined_loss_returns_terms_and_backward():
         assert lvl in terms
     total.backward()
     assert logits["order"].grad is not None
+
+
+def test_distillation_kl_matches_manual_kl():
+    """The teacher target must be probabilities, not log-probabilities."""
+    torch.manual_seed(0)
+    student = torch.randn(4, 5)
+    teacher = torch.randn(4, 5)
+    temperature = 2.0
+    loss = DistillationLoss(temperature=temperature, alpha=1.0)
+    expected = torch.nn.functional.kl_div(
+        torch.nn.functional.log_softmax(student / temperature, dim=-1),
+        torch.nn.functional.softmax(teacher / temperature, dim=-1),
+        reduction="batchmean",
+    ) * temperature ** 2
+    assert torch.isfinite(loss(student, teacher))
+    assert torch.allclose(loss(student, teacher), expected, atol=1e-6)
+
+
+def test_feature_distillation_is_finite_and_backprops():
+    torch.manual_seed(0)
+    student = torch.randn(4, 8, requires_grad=True)
+    teacher = torch.randn(4, 3)
+    loss = FeatureDistillationLoss(8, 3)
+    value = loss(student, teacher)
+    assert torch.isfinite(value)
+    value.backward()
+    assert student.grad is not None
+    assert loss.proj.weight.grad is not None
+
+
+def test_cost_matrix_ignores_masked_targets():
+    paths = torch.tensor(
+        [[0, 0, 0, 0], [0, 0, 0, 1], [1, 1, 1, 2], [1, 1, 1, 3]]
+    )
+    cm = TaxonomicCostMatrix(paths)
+    logits = torch.randn(2, 4)
+    assert cm(logits, torch.tensor([-100, -100])).item() == 0.0
+    mixed = cm(logits, torch.tensor([-100, 0]))
+    assert torch.isfinite(mixed) and mixed.item() >= 0.0

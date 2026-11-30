@@ -76,6 +76,29 @@ def test_dispatch_masks_to_parent_children(moe):
     assert out["family"][1, 0] <= -1e3  # Carabidae is not a child of order 1
 
 
+def test_masked_forward_accepts_ignore_index_targets(moe):
+    """-100 is the losses' ignore_index; masking must not index ranges[-100]."""
+    x = torch.randn(2, 3, 224, 224)
+    targets = {
+        "order": torch.tensor([-100, 1]),
+        "family": torch.tensor([-100, 2]),
+        "genus": torch.tensor([-100, 3]),
+        "species": torch.tensor([-100, 5]),
+    }
+    out = moe(x, targets)
+    # Ignored rows keep every class unmasked (the loss ignores them anyway).
+    assert torch.all(out["family"][0] > -1e3)
+    assert torch.all(out["genus"][0] > -1e3)
+    assert torch.all(out["species"][0] > -1e3)
+    assert out["family"][1, 0] <= -1e3
+
+
+def test_parent_of_roundtrips_child_ranges(moe):
+    for level, parent in (("family", 0), ("family", 1), ("genus", 0), ("species", 0)):
+        start, _end = moe.heads.child_range(level, parent)
+        assert moe.heads.parent_of(level, start) == parent
+
+
 def test_child_logits_match_masked_forward(moe):
     """Sliced inference logits equal the unmasked rows of the training forward."""
     x = torch.randn(2, 3, 224, 224)

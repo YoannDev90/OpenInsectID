@@ -122,13 +122,18 @@ class TaxonomicCostMatrix(nn.Module):
         return self
 
     def forward(self, species_logits: torch.Tensor,
-                target_species: torch.Tensor) -> torch.Tensor:
+                target_species: torch.Tensor,
+                ignore_index: int = -100) -> torch.Tensor:
         """Mean expected cost using the full species distribution.
 
         E[cost] = sum_s p(s) * cost(s, y) where cost counts divergent levels.
+        Samples whose target is ``ignore_index`` contribute nothing.
         """
+        valid = target_species != ignore_index
+        if not bool(valid.any()):
+            return species_logits.sum() * 0.0
         probs = F.softmax(species_logits, dim=-1)  # (B, n_species)
-        true_paths = self.paths[target_species]  # (B, 4)
+        true_paths = self.paths[target_species.clamp(min=0)]  # (B, 4)
         # Broadcast: (B, n_species, 4) predicted paths vs (B, 1, 4) true paths.
         pred_paths = self.paths.unsqueeze(0)  # (1, n_species, 4)
         mismatch = pred_paths != true_paths.unsqueeze(1)  # (B, n_species, 4)
@@ -136,7 +141,7 @@ class TaxonomicCostMatrix(nn.Module):
         # top down to the deepest divergence.
         per_level_cost = self.level_costs.view(1, 1, -1)
         cost = (mismatch.float() * per_level_cost).sum(-1)  # (B, n_species)
-        return (probs * cost).sum(-1).mean()
+        return (probs * cost).sum(-1)[valid].mean()
 
 
 class CombinedTaxonomicLoss(nn.Module):
@@ -199,9 +204,9 @@ class CombinedTaxonomicLoss(nn.Module):
             total = term if total is None else total + term
 
         if self.cost_matrix is not None and "species" in logits_per_level:
-            # Species targets may be masked (-100); cost matrix needs valid indices.
+            # The cost matrix skips samples masked with ignore_index=-100.
             cost = self.cost_matrix(
-                logits_per_level["species"], targets["species"].clamp(min=0)
+                logits_per_level["species"], targets["species"]
             )
             total = total + self.lambda_cost * cost
             terms["cost_matrix"] = float(cost.detach())

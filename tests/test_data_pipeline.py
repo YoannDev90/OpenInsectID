@@ -113,6 +113,49 @@ def test_duckdb_load(tmp_path):
     assert str(out["gbifID"][0]) == "1"
 
 
+def test_duckdb_load_without_optional_issues_column(tmp_path):
+    """GBIF exports vary; a missing `issues` column must not crash the loader."""
+    import polars as pl
+
+    df = pl.DataFrame(
+        {
+            "gbifID": ["1"],
+            "species": ["A"],
+            "genus": ["A"],
+            "family": ["A"],
+            "order": ["Coleoptera"],
+            "decimalLatitude": [48.8],
+            "decimalLongitude": [2.3],
+            "countryCode": ["FR"],
+            "basisOfRecord": ["HUMAN_OBSERVATION"],
+            "media": ["u"],
+        }
+    )
+    tsv = tmp_path / "occ_no_issues.tsv"
+    df.write_csv(tsv, separator="\t")
+    out = SpatialProcessor().load_occurrences(tsv)
+    assert len(out) == 1 and str(out["gbifID"][0]) == "1"
+
+
+def test_duckdb_load_missing_required_column_raises(tmp_path):
+    import polars as pl
+
+    df = pl.DataFrame(
+        {
+            "gbifID": ["1"],
+            "genus": ["A"],
+            "family": ["A"],
+            "order": ["Coleoptera"],
+            "decimalLatitude": [48.8],
+            "decimalLongitude": [2.3],
+        }
+    )
+    tsv = tmp_path / "occ_no_species.tsv"
+    df.write_csv(tsv, separator="\t")
+    with pytest.raises(ValueError, match="required columns"):
+        SpatialProcessor().load_occurrences(tsv)
+
+
 # ---------------------------------------------------------------- downloader
 
 def test_content_hash_and_dedup():
@@ -171,6 +214,19 @@ def test_gbif_parse_skips_medialess():
     assert ex._parse(raw) is None
 
 
+def test_gbif_media_ignores_non_still_image():
+    """A Sound/Video media item must never become an image URL."""
+    raw = {
+        "key": 1,
+        "order": "Coleoptera",
+        "issues": [],
+        "media": [{"type": "Sound", "identifier": "http://x/audio.mp3"}],
+    }
+    ex = GBIFExtractor()
+    assert ex._image_urls(raw) == []
+    assert ex._parse(raw) is None
+
+
 def test_gbif_params_filters():
     ex = GBIFExtractor()
     params = ex._params(0)
@@ -223,7 +279,7 @@ def test_download_sync_inside_running_loop(monkeypatch):
 
     dl = ImageDownloader(DownloadConfig())
 
-    async def fake_download(records, session):
+    async def fake_download(records, session=None):
         return DownloadResult(ok=3)
 
     monkeypatch.setattr(dl, "download_records", fake_download)

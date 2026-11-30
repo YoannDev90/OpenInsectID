@@ -65,33 +65,47 @@ class SpatialProcessor:
         """
         import duckdb
 
-        con = duckdb.connect()
-        issues_regex = "|".join(self.excluded_issues)
+        path_sql = str(tsv_path).replace("'", "''")
+        out_sql = str(self._parquet_tmp(tsv_path)).replace("'", "''")
 
+        con = duckdb.connect()
         # Detect the header: GBIF exports vary in which optional columns exist.
         cur = con.execute(
-            f"SELECT * FROM read_csv_auto('{tsv_path}', header=true, sample_size=100000) LIMIT 0"
+            f"SELECT * FROM read_csv_auto('{path_sql}', header=true, sample_size=100000) LIMIT 0"
         )
         present_cols = {col[0] for col in cur.description}
+        required = {
+            "order", "family", "genus", "species",
+            "decimalLatitude", "decimalLongitude",
+        }
+        missing = required - present_cols
+        if missing:
+            con.close()
+            raise ValueError(
+                f"Occurrence TSV is missing required columns: {sorted(missing)}"
+            )
         keep = [c for c in KEEP_COLUMNS if c in present_cols]
         cols = ", ".join(f'"{c}"' for c in keep)
         con.close()
+
+        conditions = [f'"{c}" IS NOT NULL' for c in sorted(required)]
+        params: list[str] = []
+        if "issues" in present_cols and self.excluded_issues:
+            conditions.append(
+                '("issues" IS NULL OR NOT regexp_matches("issues", ?))'
+            )
+            params.append("|".join(self.excluded_issues))
+        where = " AND ".join(conditions)
 
         con = duckdb.connect()
         query = f"""
         COPY (
             SELECT {cols}
-            FROM read_csv_auto('{tsv_path}', header=true, sep='\t', sample_size=100000)
-            WHERE "order" IS NOT NULL
-              AND "family" IS NOT NULL
-              AND "genus" IS NOT NULL
-              AND "species" IS NOT NULL
-              AND "decimalLatitude" IS NOT NULL
-              AND "decimalLongitude" IS NOT NULL
-              AND ("issues" IS NULL OR NOT regexp_matches("issues", '{issues_regex}'))
-        ) TO '{self._parquet_tmp(tsv_path)}' (FORMAT PARQUET)
+            FROM read_csv_auto('{path_sql}', header=true, sep='\t', sample_size=100000)
+            WHERE {where}
+        ) TO '{out_sql}' (FORMAT PARQUET)
         """
-        con.execute(query)
+        con.execute(query, params)
         df = pl.read_parquet(self._parquet_tmp(tsv_path))
         con.close()
         return df

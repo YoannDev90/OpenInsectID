@@ -5,7 +5,8 @@ construct the model + loss, and call ``Trainer.fit``. Supports:
 - per-level hierarchical loss (CE for order/family, Focal for genus/species)
   plus the taxonomic cost-matrix penalty,
 - optional Mixup/CutMix,
-- optional BioCLIP knowledge distillation (teacher must be supplied),
+- optional feature distillation from a supplied teacher (BioCLIP or any
+  embedding model),
 - gradient clipping, cosine LR, AMP on GPU,
 - accuracy at each level and end-to-end path accuracy,
 - bit-exact resumable training: checkpoints carry every RNG stream (torch,
@@ -29,6 +30,7 @@ from torch.utils.data import DataLoader
 
 from ..models.moe import HierarchicalMoE
 from .augment import mixup_cutmix_batch
+from .distillation import FeatureDistillationLoss
 from .losses import CombinedTaxonomicLoss
 
 
@@ -56,6 +58,11 @@ class TrainConfig:
     focal_gamma: float = 2.0
     focal_alpha: float = 0.25
     lambda_cost: float = 1.0
+    # Feature distillation from a frozen teacher (0 disables). The teacher must
+    # return a (B, D) embedding tensor for the batch of images.
+    distill_weight: float = 0.0
+    distill_mode: str = "cosine"  # cosine | mse
+    distill_image_size: int = 224
     use_amp: bool = True
     log_every: int = 50
     device: str = "cuda"
@@ -101,8 +108,31 @@ class Trainer:
         torch.backends.cudnn.benchmark = False
         self.model.to(self.device)
         self.teacher = teacher
+        self.distill: FeatureDistillationLoss | None = None
         if teacher is not None:
             teacher.to(self.device).eval()
+            for p in teacher.parameters():
+                p.requires_grad_(False)
+            if config.distill_weight > 0:
+                # Probe the teacher once to learn its embedding dimension. The
+                # projection is part of the optimizer from the start, so a
+                # checkpoint restores a complete optimizer state.
+                with torch.no_grad():
+                    probe = torch.zeros(
+                        1, 3, config.distill_image_size, config.distill_image_size,
+                        device=self.device,
+                    )
+                    teacher_out = teacher(probe)
+                if not torch.is_tensor(teacher_out):
+                    raise TypeError(
+                        "distillation teacher must return a (B, D) tensor; "
+                        f"got {type(teacher_out).__name__}"
+                    )
+                self.distill = FeatureDistillationLoss(
+                    model.heads.feature_dim,
+                    int(teacher_out.size(-1)),
+                    mode=config.distill_mode,
+                ).to(self.device)
         # species_paths for the cost matrix, aligned with the model label space.
         from .losses import TaxonomicCostMatrix
 
@@ -122,8 +152,11 @@ class Trainer:
         self.loss_fn.cost_matrix = self.cost_matrix
         self.loss_fn.to(self.device)
         self.cost_matrix.to(self.device)
+        params = list(model.parameters())
+        if self.distill is not None:
+            params += list(self.distill.parameters())
         self.optimizer = torch.optim.AdamW(
-            model.parameters(), lr=config.lr, weight_decay=config.weight_decay
+            params, lr=config.lr, weight_decay=config.weight_decay
         )
         self.scaler = torch.amp.GradScaler(
             enabled=config.use_amp and self.device.type == "cuda"
@@ -153,6 +186,9 @@ class Trainer:
                 "model": self.model.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
                 "scaler": self.scaler.state_dict(),
+                "distill": (
+                    self.distill.state_dict() if self.distill is not None else None
+                ),
                 "epoch": int(epoch),
                 "rng": rng,
             },
@@ -191,14 +227,31 @@ class Trainer:
             )
             self.start_epoch = 0
             return 0
-        self.optimizer.load_state_dict(ckpt["optimizer"])
+        distill_state = ckpt.get("distill")
+        if self.distill is not None and distill_state is not None:
+            self.distill.load_state_dict(distill_state)
+        elif self.distill is not None:
+            print(
+                f"checkpoint {path} has no distillation projection: "
+                "keeping a freshly initialized projection"
+            )
+
+        opt_state = ckpt["optimizer"]
+        if len(opt_state["param_groups"]) != len(self.optimizer.param_groups):
+            print(
+                f"checkpoint {path} optimizer has "
+                f"{len(opt_state['param_groups'])} parameter groups, trainer has "
+                f"{len(self.optimizer.param_groups)}: optimizer state not restored"
+            )
+        else:
+            self.optimizer.load_state_dict(opt_state)
+            # Optimizer state tensors come back on CPU: move them to the device.
+            for state in self.optimizer.state.values():
+                for k, v in state.items():
+                    if torch.is_tensor(v):
+                        state[k] = v.to(self.device)
         if ckpt.get("scaler"):
             self.scaler.load_state_dict(ckpt["scaler"])
-        # Optimizer state tensors come back on CPU: move them to the device.
-        for state in self.optimizer.state.values():
-            for k, v in state.items():
-                if torch.is_tensor(v):
-                    state[k] = v.to(self.device)
         rng = ckpt.get("rng")
         if rng:
             torch.set_rng_state(rng["torch"])
@@ -220,14 +273,29 @@ class Trainer:
             for lvl in ("order", "family", "genus", "species")
         }
 
+    def _teacher_features(self, images: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            out = self.teacher(images)
+        if not torch.is_tensor(out):
+            raise TypeError(
+                "distillation teacher must return a (B, D) tensor; "
+                f"got {type(out).__name__}"
+            )
+        return out
+
     def _step_loss(self, images, targets):
+        use_distill = (
+            self.distill is not None
+            and self.cfg.distill_weight > 0
+            and self.model.training
+        )
         if self.cfg.mixup_alpha > 0 and self.model.training:
             # Blend targets, then ONE trunk pass over the concatenated batch
-            # (forward_mix); branch A stays the clean images/targets.
+            # (forward_mix_features); branch A stays the clean images/targets.
             images_b, targets_b, lam = mixup_cutmix_batch(
                 images, targets, self.cfg.mixup_alpha, self.cfg.mixup_prob
             )
-            logits, logits_b = self.model.forward_mix(
+            logits, logits_b, z_a, z_b = self.model.forward_mix_features(
                 images, targets, images_b, targets_b
             )
             loss = 0.0
@@ -235,13 +303,33 @@ class Trainer:
                 l_a, _ = self._level_loss(logits[lvl], targets[lvl], lvl)
                 l_b, _ = self._level_loss(logits_b[lvl], targets_b[lvl], lvl)
                 loss = loss + lam * l_a + (1 - lam) * l_b
-            cost = self.cost_matrix(
-                logits["species"], targets["species"].clamp(min=0)
-            )
+            cost_a = self.cost_matrix(logits["species"], targets["species"])
+            cost_b = self.cost_matrix(logits_b["species"], targets_b["species"])
+            cost = lam * cost_a + (1 - lam) * cost_b
             loss = loss + self.cfg.lambda_cost * cost
-            return loss, {"total": float(loss.detach())}, logits
-        logits = self.model(images, targets)
+            terms = {
+                "cost_matrix": float(cost.detach()),
+                "total": float(loss.detach()),
+            }
+            if use_distill:
+                teacher = self._teacher_features(torch.cat([images, images_b], dim=0))
+                t_a, t_b = teacher.chunk(2, dim=0)
+                distill = (
+                    lam * self.distill(z_a, t_a)
+                    + (1 - lam) * self.distill(z_b, t_b)
+                )
+                loss = loss + self.cfg.distill_weight * distill
+                terms["distill"] = float(distill.detach())
+                terms["total"] = float(loss.detach())
+            return loss, terms, logits
+        logits, z = self.model.forward_features(images, targets)
         loss, terms = self.loss_fn(logits, targets)
+        if use_distill:
+            teacher = self._teacher_features(images)
+            distill = self.distill(z, teacher)
+            loss = loss + self.cfg.distill_weight * distill
+            terms["distill"] = float(distill.detach())
+            terms["total"] = float(loss.detach())
         return loss, terms, logits
 
     def _level_loss(self, logits, target, level):

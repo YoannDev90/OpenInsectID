@@ -72,7 +72,10 @@ class ImageDownloader:
         return "".join(c if c.isalnum() or c in "-_ " else "_" for c in name).strip() or fallback
 
     def relative_path(self, record) -> Path:
-        """``{order}/{family}/{genus}/{species}/{sha256}.jpg`` under raw_root."""
+        """``{order}/{family}/{genus}/{species}/`` under raw_root.
+
+        The downloader appends the content-hash filename (``{sha256}.jpg``).
+        """
         lin = record.lineage
         seg = [self.safe_segment(getattr(lin, k)) for k in ("order", "family", "genus", "species")]
         return Path(*seg)
@@ -111,41 +114,50 @@ class ImageDownloader:
                 await asyncio.sleep(self.config.backoff ** attempt)
         return None
 
-    async def download_records(self, records, session) -> DownloadResult:
-        """Download every image URL of each record into its taxonomic folder."""
+    async def download_records(self, records, session=None) -> DownloadResult:
+        """Download every image URL of each record into its taxonomic folder.
+
+        Reuses ``session`` when supplied; otherwise opens and closes its own
+        ``aiohttp.ClientSession``.
+        """
         import aiohttp
 
+        if session is not None:
+            return await self._download_records(records, session)
+        async with aiohttp.ClientSession() as own_session:
+            return await self._download_records(records, own_session)
+
+    async def _download_records(self, records, session) -> DownloadResult:
         sem = asyncio.Semaphore(self.config.concurrency)
         root = Path(self.config.raw_root)
         self._results = DownloadResult()
 
-        async with aiohttp.ClientSession() as session:
-            async def one(record) -> None:
-                base = root / self.relative_path(record)
-                async with sem:
-                    for url in record.image_urls:
-                        data = await self.fetch(session, url)
-                        if data is None:
-                            self._results.failed += 1
-                            continue
-                        h = self.content_hash(data)
-                        if h in self._results.seen_hashes:
-                            self._results.skipped += 1
-                            continue
-                        self._results.seen_hashes.add(h)
-                        dest = base / f"{h}.jpg"
-                        if dest.exists():
-                            self._results.skipped += 1
-                            continue
-                        base.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(data)
-                        self._results.ok += 1
+        async def one(record) -> None:
+            base = root / self.relative_path(record)
+            async with sem:
+                for url in record.image_urls:
+                    data = await self.fetch(session, url)
+                    if data is None:
+                        self._results.failed += 1
+                        continue
+                    h = self.content_hash(data)
+                    if h in self._results.seen_hashes:
+                        self._results.skipped += 1
+                        continue
+                    self._results.seen_hashes.add(h)
+                    dest = base / f"{h}.jpg"
+                    if dest.exists():
+                        self._results.skipped += 1
+                        continue
+                    base.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+                    self._results.ok += 1
 
-            tasks = [asyncio.create_task(one(r)) for r in records]
-            await asyncio.gather(*tasks)
+        tasks = [asyncio.create_task(one(r)) for r in records]
+        await asyncio.gather(*tasks)
         return self._results
 
     def download_sync(self, records) -> DownloadResult:
         from ._compat import run_async
 
-        return run_async(self.download_records(records, None))
+        return run_async(self.download_records(records))

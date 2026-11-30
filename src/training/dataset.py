@@ -19,11 +19,13 @@ of ``HierarchicalMoE`` (order/family/genus/species).
 
 from __future__ import annotations
 
+import copy
+import random
 from pathlib import Path
 
 import torch
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Subset
 
 from ..models.taxonomy import TaxonomyTree
 
@@ -122,6 +124,43 @@ def _collate(batch: list[dict]) -> dict:
     return out
 
 
+def stratified_split_indices(
+    species: list[str], val_fraction: float, seed: int = 42
+) -> tuple[list[int], list[int]]:
+    """Deterministic species-stratified train/val index split.
+
+    Every species with at least two rows contributes at least one row to
+    validation and keeps at least one training row, so rare species are not
+    silently absent from either side. Species with a single row stay in train
+    unless that would leave validation empty (tiny smoke-test manifests).
+    """
+    groups: dict[str, list[int]] = {}
+    for i, name in enumerate(species):
+        groups.setdefault(name, []).append(i)
+
+    rng = random.Random(seed)
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    for name in sorted(groups):
+        idx = groups[name]
+        rng.shuffle(idx)
+        if len(idx) >= 2:
+            k = max(1, int(round(len(idx) * val_fraction)))
+            k = min(k, len(idx) - 1)
+            val_idx.extend(idx[:k])
+            train_idx.extend(idx[k:])
+        else:
+            train_idx.extend(idx)
+
+    if len(species) > 1:
+        # Guarantee both sides are non-empty on tiny manifests.
+        if not val_idx:
+            val_idx.append(train_idx.pop())
+        if not train_idx:
+            train_idx.append(val_idx.pop())
+    return train_idx, val_idx
+
+
 def build_dataloaders(
     manifest_path: str | Path,
     image_root: str | Path,
@@ -129,24 +168,30 @@ def build_dataloaders(
     val_fraction: float = 0.1,
     num_workers: int = 2,
     transform=None,
+    val_transform=None,
     seed: int = 42,
     tree: TaxonomyTree | None = None,
 ) -> tuple[DataLoader, DataLoader, TaxonomyTree]:
     """Split the manifest into train/val by species-stratified rows.
 
+    ``transform`` is used for training. ``val_transform`` is used for the
+    validation subset and should be deterministic (``eval_transform``); when
+    omitted it falls back to ``transform`` for backwards compatibility.
+
     Returns (train_loader, val_loader, tree).
     """
-    import polars as pl
-    from torch.utils.data import random_split
-
     ds = InsectDataset(manifest_path, image_root, tree=tree, transform=transform)
-    n_val = int(len(ds) * val_fraction)
-    if len(ds) > 1:
-        # Always keep >=1 val row and >=1 train row on tiny (smoke-test) sets.
-        n_val = min(max(n_val, 1), len(ds) - 1)
-    n_train = len(ds) - n_val
-    generator = torch.Generator().manual_seed(seed)
-    train_ds, val_ds = random_split(ds, [n_train, n_val], generator=generator)
+    train_idx, val_idx = stratified_split_indices(
+        ds.df["species"].to_list(), val_fraction, seed
+    )
+
+    # Two dataset views share the manifest/tree but carry different transforms.
+    train_view = copy.copy(ds)
+    val_view = copy.copy(ds)
+    val_view.transform = val_transform if val_transform is not None else transform
+    train_ds = Subset(train_view, train_idx)
+    val_ds = Subset(val_view, val_idx)
+
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
         num_workers=num_workers, collate_fn=_collate,

@@ -242,6 +242,58 @@ def test_run_sample_writes_parts_and_resumes(tmp_path):
     assert sorted(calls) == [10, 11, 12, 13, 14]
 
 
+def test_run_sample_uses_the_shard_plan_not_the_whole_census(tmp_path):
+    """Only the top `target_species` assigned to shards should be sampled."""
+    cfg = _cfg()
+    cfg.part_species = 2
+    census_path = write_parquet_atomic(
+        _census_df([(k, 60) for k in (10, 11, 12, 13, 14)]),
+        tmp_path / "census.parquet",
+    )
+    write_parquet_atomic(
+        pl.DataFrame(
+            {"species_key": [10, 11, 12], "shard": [0, 0, 0],
+             "est_images": [39, 39, 39]},
+            schema={"species_key": pl.Int64, "shard": pl.Int32,
+                    "est_images": pl.Int32},
+        ),
+        tmp_path / "shards.parquet",
+    )
+    calls: list[int] = []
+
+    async def fetch(query):
+        key = int(dict(query)["speciesKey"])
+        calls.append(key)
+        return {"results": [_sample_raw(key)]}
+
+    out = run_async(run_sample(cfg, census_path, tmp_path / "sampling", fetch))
+    assert sorted(calls) == [10, 11, 12]
+    assert sorted(p.name for p in out.glob("part-*.parquet")) == [
+        "part-000000.parquet", "part-000002.parquet",
+    ]
+
+
+def test_run_sample_rejects_non_prefix_shard_plan(tmp_path):
+    cfg = _cfg()
+    census_path = write_parquet_atomic(
+        _census_df([(k, 60) for k in (10, 11)]), tmp_path / "census.parquet"
+    )
+    write_parquet_atomic(
+        pl.DataFrame(
+            {"species_key": [11, 10], "shard": [0, 0], "est_images": [39, 39]},
+            schema={"species_key": pl.Int64, "shard": pl.Int32,
+                    "est_images": pl.Int32},
+        ),
+        tmp_path / "shards.parquet",
+    )
+
+    async def fetch(query):  # pragma: no cover - must not be called
+        raise AssertionError("network should not be touched")
+
+    with pytest.raises(ValueError, match="prefix"):
+        run_async(run_sample(cfg, census_path, tmp_path / "sampling", fetch))
+
+
 def test_sampling_index_rows_and_errors(tmp_path):
     cfg = _cfg()
     cfg.part_species = 2

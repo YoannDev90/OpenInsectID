@@ -46,21 +46,29 @@ def export_module(
     """
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    was_training = module.training
+    tensors = list(module.parameters()) + list(module.buffers())
+    device = tensors[0].device if tensors else torch.device("cpu")
     module = module.eval().cpu()
     dummy = torch.randn(batch_size, *input_shape)
     dynamic_axes = (
         {input_name: {0: "batch"}, "logits": {0: "batch"}} if dynamic_batch else None
     )
-    torch.onnx.export(
-        module,
-        dummy,
-        str(out_path),
-        input_names=[input_name],
-        output_names=["logits"],
-        dynamic_axes=dynamic_axes,
-        opset_version=opset,
-        do_constant_folding=True,
-    )
+    try:
+        torch.onnx.export(
+            module,
+            dummy,
+            str(out_path),
+            input_names=[input_name],
+            output_names=["logits"],
+            dynamic_axes=dynamic_axes,
+            opset_version=opset,
+            do_constant_folding=True,
+        )
+    finally:
+        # Exporting is a read-only operation from the caller's perspective.
+        module.train(was_training)
+        module.to(device)
     return out_path
 
 

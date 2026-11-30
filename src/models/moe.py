@@ -155,6 +155,17 @@ class HierarchicalMoE(nn.Module):
         """Trunk forward: images (B, 3, H, W) -> features (B, D)."""
         return self.trunk(x)
 
+    def forward_features(
+        self, x: torch.Tensor, targets: dict[str, torch.Tensor]
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Training forward pass returning ``(logits, features)``.
+
+        The features are exposed for feature distillation without a second
+        trunk pass.
+        """
+        z = self.features(x)
+        return self.heads(z, targets), z
+
     def forward(
         self, x: torch.Tensor, targets: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
@@ -166,6 +177,28 @@ class HierarchicalMoE(nn.Module):
         """
         return self.heads(self.features(x), targets)
 
+    def forward_mix_features(
+        self,
+        x_a: torch.Tensor,
+        targets_a: dict[str, torch.Tensor],
+        x_b: torch.Tensor,
+        targets_b: dict[str, torch.Tensor],
+    ) -> tuple[
+        dict[str, torch.Tensor],
+        dict[str, torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Mixup forward returning ``(logits_a, logits_b, features_a, features_b)``.
+
+        ONE trunk pass over the concatenated batch, then the heads applied to
+        each half with its own targets. The features are exposed for feature
+        distillation.
+        """
+        z = self.features(torch.cat([x_a, x_b], dim=0))
+        z_a, z_b = z.chunk(2, dim=0)
+        return self.heads(z_a, targets_a), self.heads(z_b, targets_b), z_a, z_b
+
     def forward_mix(
         self,
         x_a: torch.Tensor,
@@ -175,9 +208,10 @@ class HierarchicalMoE(nn.Module):
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Mixup forward: ONE trunk pass over the concatenated batch, then the
         heads applied to each half with its own targets."""
-        z = self.features(torch.cat([x_a, x_b], dim=0))
-        z_a, z_b = z.chunk(2, dim=0)
-        return self.heads(z_a, targets_a), self.heads(z_b, targets_b)
+        logits_a, logits_b, _z_a, _z_b = self.forward_mix_features(
+            x_a, targets_a, x_b, targets_b
+        )
+        return logits_a, logits_b
 
     # --------------------------------------------------------------- inference
 

@@ -1,4 +1,7 @@
 # Hierarchical Vision MoE configuration
+#
+# Reference defaults only: the package does not load this file yet. Keep it in
+# sync with TrainConfig / CombinedTaxonomicLoss if you change code defaults.
 
 backbone:
   # "mnv4_small" or "mnv4_medium" (MobileNetV4-style UIB stack)
@@ -7,12 +10,13 @@ backbone:
 training:
   image_size: 224
   batch_size: 128
-  epochs_per_level: 30
+  epochs: 30
   lr: 0.001
   weight_decay: 0.0001
-  # Distillation from BioCLIP (teacher) — 0 disables KD
-  distill_temperature: 4.0
-  distill_alpha: 0.5
+  # Feature distillation from a teacher (BioCLIP or any embedding model).
+  # 0 disables it; the teacher is passed to Trainer(teacher=...).
+  distill_weight: 0.5
+  distill_mode: cosine  # cosine | mse
 
 loss:
   # Per-level weights w_k (order, family, genus, species).
@@ -20,8 +24,8 @@ loss:
   level_weights: [8.0, 4.0, 2.0, 1.0]
   # Taxonomic cost-matrix strength
   lambda_cost: 1.0
-  # Per-level loss type: "ce" or "focal" (focal recommended for genus/species long-tail)
-  level_loss_types: [ce, ce, focal, focal]
+  # Per-level loss types are fixed in CombinedTaxonomicLoss (focal on
+  # genus/species for the long tail); this file is reference documentation.
   focal_gamma: 2.0
   focal_alpha: 0.25
 

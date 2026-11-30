@@ -117,6 +117,9 @@ def test_path_divergence():
     assert path_divergence(a, b) == 3  # same genus, differ at species
     assert path_divergence(a, c) == 2  # same family, differ at genus
     assert path_divergence(a, d) == 0  # differ at order
+    # A prefix path has the shorter path's depth as its LCA.
+    assert path_divergence(("Coleoptera",), a) == 1
+    assert path_divergence(a, ("Coleoptera", "Carabidae")) == 2
 
 
 def test_dedupe_and_collision_safety():

@@ -70,3 +70,34 @@ def test_timm_prefix_is_optional():
     except ImportError:
         with pytest.raises(ImportError, match="timm"):
             build_backbone("timm:whatever")
+
+
+def test_timm_backbone_returns_pooled_features(monkeypatch):
+    """The timm seam is a trunk: it must disable the classifier and return
+    (B, num_features), not (B, num_classes) logits."""
+    import sys
+    import types
+
+    import torch.nn as nn
+
+    captured = {}
+
+    class FakeModel(nn.Module):
+        num_features = 7
+
+        def forward(self, x):
+            return torch.zeros(x.size(0), self.num_features)
+
+    fake_timm = types.ModuleType("timm")
+
+    def create_model(name, pretrained=False, **kwargs):
+        captured.update(kwargs)
+        return FakeModel()
+
+    fake_timm.create_model = create_model
+    monkeypatch.setitem(sys.modules, "timm", fake_timm)
+
+    bb = build_backbone("timm:fake")
+    assert captured["num_classes"] == 0
+    assert bb.out_channels == 7
+    assert bb(torch.randn(2, 3, 32, 32)).shape == (2, 7)

@@ -461,7 +461,7 @@ Set the accelerator to **GPU**. This notebook:
    per-shard `data-NN` input datasets),
 2. builds the taxonomy tree,
 3. constructs the 4-level MoE, the hierarchical + focal + cost-matrix loss,
-4. trains with optional Mixup/CutMix and BioCLIP distillation,
+4. trains with optional Mixup/CutMix and feature distillation (BioCLIP teacher),
 5. saves per-level checkpoints.
 """
         ),
@@ -501,6 +501,8 @@ cfg = TrainConfig(
     focal_gamma=2.0, focal_alpha=0.25,    # long-tail on genus/species
     lambda_cost=1.0,                      # taxonomic cost-matrix strength
     mixup_alpha=0.4,
+    distill_weight=0.5,                   # 0 disables feature distillation
+    distill_mode="cosine",
     device=device,
     # Chunked training: checkpoint every 5 epochs and stop cleanly once the
     # wall-clock budget is spent (guards the ~9h kernel limit and the GPU
@@ -554,7 +556,8 @@ print(f"image roots: {len(IMAGE_ROOT) if isinstance(IMAGE_ROOT, dict) else 1}")
 train_loader, val_loader, tree = build_dataloaders(
     MANIFEST, IMAGE_ROOT, batch_size=128,
     val_fraction=0.1, num_workers=2,
-    transform=train_transform(image_size=224), seed=42,
+    transform=train_transform(image_size=224),
+    val_transform=eval_transform(image_size=224), seed=42,
 )
 print("orders:", len(tree.orders), "species:", tree.num_species)
 '''
@@ -577,8 +580,9 @@ print(f"classes: {model.n_orders} orders / {model.n_families} families / "
         md(
             """## Distillation (optional)
 
-Supply a BioCLIP teacher to transfer biologically-informed visual features.
-Requires `pip install transformers` and a GPU. Leave `teacher = None` to skip.
+Supply a BioCLIP teacher (or any model returning `(B, D)` embeddings) to
+transfer biologically-informed features into the trunk. Requires
+`pip install transformers` and a GPU. Leave `teacher = None` to skip.
 """
         ),
         code(
@@ -774,7 +778,7 @@ print("manifest:", (onnx_dir / "manifest.json").exists())
         md("## INT8 post-training quantization of the trunk (calibration set)"),
         code(
             '''\
-from src.export import quantize_static_int8, quantize_dynamic_int8
+from src.export import quantize_static_int8
 import torch
 
 # Calibration images: a representative batch from your validation set.

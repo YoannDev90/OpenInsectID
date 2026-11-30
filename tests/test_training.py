@@ -8,6 +8,7 @@ manifests (8-row e2e batches).
 from pathlib import Path
 
 import polars as pl
+import pytest
 from PIL import Image
 
 
@@ -49,6 +50,64 @@ def test_tiny_manifest_never_yields_empty_loaders(tmp_path):
     # Tiny manifests must still produce a non-empty val split.
     assert len(val_loader.dataset) == 1
     assert tree.num_species >= 1
+
+
+def test_build_dataloaders_uses_val_transform_and_stratifies(tmp_path):
+    """Validation must be deterministic and every species must appear on both
+    sides when it has enough rows (long-tail datasets otherwise lose rare
+    species from validation entirely)."""
+    import torch
+
+    from src.training import build_dataloaders
+
+    root = tmp_path / "images"
+    rows = []
+    for sp in ("spA", "spB"):
+        for i in range(5):
+            rel = f"Order/Fam/Gen/{sp}_{i}/{i}.jpg"
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (64, 64), (i * 20, 30, 40)).save(p)
+            rows.append({
+                "image_path": rel, "order": "Order", "family": "Fam",
+                "genus": "Gen", "species": sp,
+            })
+    mpath = tmp_path / "manifest.parquet"
+    pl.DataFrame(rows).write_parquet(mpath)
+
+    class ConstTransform:
+        def __init__(self, value):
+            self.value = value
+
+        def __call__(self, img):
+            return torch.full((3, 8, 8), self.value)
+
+    train_t, val_t = ConstTransform(1.0), ConstTransform(2.0)
+    train_loader, val_loader, _tree = build_dataloaders(
+        mpath, root, batch_size=4, val_fraction=0.2, num_workers=0,
+        transform=train_t, val_transform=val_t, seed=0,
+    )
+
+    assert train_loader.dataset.dataset.transform is train_t
+    assert val_loader.dataset.dataset.transform is val_t
+
+    def species_of(loader):
+        df = loader.dataset.dataset.df
+        return {df["species"][i] for i in loader.dataset.indices}
+
+    assert species_of(train_loader) == species_of(val_loader) == {"spA", "spB"}
+    assert len(train_loader.dataset) == 8 and len(val_loader.dataset) == 2
+    batch = next(iter(val_loader))
+    assert torch.allclose(batch["image"], torch.full_like(batch["image"], 2.0))
+
+
+def test_stratified_split_keeps_rare_species_in_both_splits():
+    from src.training.dataset import stratified_split_indices
+
+    species = ["rare"] * 2 + ["common"] * 10
+    train_idx, val_idx = stratified_split_indices(species, 0.2, seed=0)
+    assert {species[i] for i in val_idx} == {"rare", "common"}
+    assert {species[i] for i in train_idx} == {"rare", "common"}
 
 
 def test_trainer_one_epoch_on_tiny_manifest(tmp_path):
@@ -111,6 +170,93 @@ def test_step_loss_mixup_path_costs_and_backprops(tmp_path):
     assert torch.isfinite(loss)
     assert loss.requires_grad
     loss.backward()
+
+
+def test_mixup_cost_term_blends_both_branches(tmp_path, monkeypatch):
+    """The taxonomic cost must follow the same lam blend as the CE terms."""
+    import torch
+
+    import src.training.trainer as trainer_mod
+    from src.models import HierarchicalMoE
+    from src.training import (
+        Trainer, TrainConfig, build_dataloaders, train_transform,
+    )
+
+    mpath, root = _write_tiny_manifest(tmp_path, n=8)
+    train_loader, _, tree = build_dataloaders(
+        mpath, root, batch_size=8, val_fraction=0.25,
+        num_workers=0, transform=train_transform(image_size=224), seed=0,
+    )
+    cfg = TrainConfig(
+        epochs=1, device="cpu", use_amp=False,
+        mixup_alpha=0.4, mixup_prob=1.0, log_every=1,
+    )
+    trainer = Trainer(HierarchicalMoE(tree, backbone_name="mnv4_small"), cfg)
+    trainer.model.train()
+
+    batch = next(iter(train_loader))
+    images = batch["image"]
+    targets = trainer._targets(batch)
+    targets = {k: torch.zeros_like(v) for k, v in targets.items()}
+    targets_b = {k: torch.ones_like(v) for k, v in targets.items()}
+
+    monkeypatch.setattr(
+        trainer_mod, "mixup_cutmix_batch",
+        lambda images, targets, alpha, prob: (images, targets_b, 0.25),
+    )
+    calls: list[int] = []
+
+    def fake_cost(logits, target):
+        calls.append(int(target[0]))
+        value = 1.0 if int(target[0]) == 0 else 3.0
+        return torch.tensor(value, requires_grad=True)
+
+    trainer.cost_matrix = fake_cost
+    loss, terms, _logits = trainer._step_loss(images, targets)
+    assert calls == [0, 1]
+    assert terms["cost_matrix"] == pytest.approx(0.25 * 1.0 + 0.75 * 3.0)
+    assert torch.isfinite(loss)
+
+
+def test_trainer_feature_distillation_runs_and_checkpoints(tmp_path):
+    """A supplied teacher must actually contribute a loss term and its
+    projection must survive a checkpoint roundtrip."""
+    import torch
+    import torch.nn as nn
+
+    from src.models import HierarchicalMoE
+    from src.training import (
+        Trainer, TrainConfig, build_dataloaders, train_transform,
+    )
+
+    class FakeTeacher(nn.Module):
+        def forward(self, x):
+            return x.mean(dim=(2, 3))  # (B, 3)
+
+    mpath, root = _write_tiny_manifest(tmp_path, n=8)
+    train_loader, val_loader, tree = build_dataloaders(
+        mpath, root, batch_size=8, val_fraction=0.25,
+        num_workers=0, transform=train_transform(image_size=224), seed=0,
+    )
+    ckpt_dir = tmp_path / "ckpt"
+    cfg = TrainConfig(
+        epochs=1, device="cpu", use_amp=False, mixup_alpha=0.0,
+        distill_weight=0.5, ckpt_dir=str(ckpt_dir), ckpt_every=1,
+    )
+    trainer = Trainer(HierarchicalMoE(tree, backbone_name="mnv4_small"), cfg,
+                      teacher=FakeTeacher())
+    assert trainer.distill is not None
+    history = trainer.fit(train_loader, val_loader)
+    assert "distill" in history["train"][0].terms
+    assert torch.isfinite(torch.tensor(history["train"][0].terms["distill"]))
+    assert (ckpt_dir / "last.pt").exists()
+
+    t2 = Trainer(HierarchicalMoE(tree, backbone_name="mnv4_small"), cfg,
+                 teacher=FakeTeacher())
+    assert t2.load_checkpoint(ckpt_dir / "last.pt") == 1
+    for a, b in zip(trainer.distill.state_dict().values(),
+                    t2.distill.state_dict().values()):
+        assert torch.equal(a, b)
 
 
 def test_checkpoint_roundtrip_and_resume(tmp_path):

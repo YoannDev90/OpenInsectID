@@ -110,7 +110,8 @@ class CascadeHeads(nn.Module):
         """Global index of the parent owning a child class."""
         rng = getattr(self, f"range_{level}")
         # First boundary strictly greater than child_idx, minus one.
-        return int(torch.searchsorted(rng, torch.tensor(child_idx + 1))) - 1
+        probe = torch.tensor(child_idx + 1, device=rng.device)
+        return int(torch.searchsorted(rng, probe)) - 1
 
     def child_logits(self, z: torch.Tensor, level: str, parent_idx: int) -> torch.Tensor:
         """Logits over one parent's children only — the inference path.
@@ -134,10 +135,16 @@ class CascadeHeads(nn.Module):
         nondeterminism (the property the sorted expert dispatch protected).
         """
         rng = getattr(self, f"range_{level}")
-        starts = rng[parent_idx]          # (B,)
-        ends = rng[parent_idx + 1]        # (B,)
+        # -100 marks ignored samples (the losses' ignore_index): they have no
+        # valid parent, so leave every class unmasked and let the loss ignore
+        # the row instead of indexing the range buffer with -100.
+        has_parent = parent_idx >= 0
+        safe_parent = parent_idx.clamp(min=0)
+        starts = rng[safe_parent]          # (B,)
+        ends = rng[safe_parent + 1]        # (B,)
         cols = torch.arange(logits.size(1), device=logits.device)
         valid = (cols >= starts[:, None]) & (cols < ends[:, None])
+        valid = valid | (~has_parent)[:, None]
         # Cast back to fp32: under AMP the heads run in half precision while
         # the loss consumes fp32 global-label-space tensors (parity with the
         # old scatter buffer, which inherited the input's fp32 dtype).

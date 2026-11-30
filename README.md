@@ -57,14 +57,16 @@ cascade robust to a wrong first guess.
 ## Repository layout
 
 ```
-configs/               # data + model YAML (GBIF filters, H3, backbones, τ thresholds)
+configs/               # reference data/model YAML (not loaded by the package;
+                       #   runtime defaults live in the dataclasses)
 src/
   data_pipeline/       # GBIF ingestion, DuckDB/H3 spatial cleaning, async image
                        #   download, automated curation
   models/              # MobileNetV4 UIB backbones, taxonomy tree, cascade heads,
                        #   Top-K router, the 4-level HierarchicalMoE cascade
   training/            # hierarchical CE + focal + taxonomic cost-matrix loss,
-                       #   BioCLIP distillation, dataset, Mixup/CutMix, Trainer
+                       #   feature distillation (BioCLIP or any embedding teacher),
+                       #   dataset, Mixup/CutMix, Trainer
   export/              # trunk+heads ONNX, INT8 PTQ, TFLite conversion
 notebooks/             # runnable Kaggle entry points (data → train → export)
 tests/                 # unit tests covering all of the above
@@ -82,7 +84,8 @@ built for Gemma 3n (768×768 inputs, sparse attention, RMSNorm/GELU). The only
 public pretrained weights are under the **Gemma license** and its classification
 heads are marked WIP. It is not a drop-in replacement for the compact on-device
 trunk, so MobileNetV4 remains the default. A `timm:<model>` seam is provided for
-experimentation:
+experimentation; it creates the model with `num_classes=0` and returns pooled
+`(B, num_features)` embeddings:
 
 ```python
 from src.models import build_backbone
@@ -150,8 +153,8 @@ print(res.describe())                # deepest certain taxon + confidence
   report "Genus certain, species uncertain" style fallbacks.
 - **DuckDB + Uber H3** for world-scale, RAM-safe occurrence cleaning and spatial
   outlier (mislabelled / lab specimen) removal.
-- **BioCLIP distillation** to transfer biologically-informed features into the
-  shared trunk (optional, needs `transformers` + GPU).
+- **Feature distillation** from BioCLIP or any teacher that returns embeddings
+  (`FeatureDistillationLoss`, optional, needs `transformers` + GPU).
 - **INT8 PTQ + TFLite** for NNAPI/Hexagon on-device inference.
 
 ## Dataset

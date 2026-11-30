@@ -1,13 +1,16 @@
 # Architecture detail: shared trunk + per-parent heads
 
-Status: **proposal awaiting validation** (user decision "detail the architecture
-first"). Target scale: **40,000 species x up to 150 images each**.
+Status: **implemented** in `src/models/moe.py` + `src/models/heads.py` (shared
+trunk, per-parent heads, masked training forward). Sections below that describe
+the pre-refactor full-expert design are kept as rationale; `src/models/experts.py`
+has been deleted. Target scale: **40,000 species x up to 150 images each**.
 
-## 1. Why the current design cannot reach 40k species
+## 1. Why the old full-expert design could not reach 40k species
 
-Today `HierarchicalMoE` (src/models/moe.py) instantiates one **full expert per
-parent node** — `Expert` = complete MobileNetV4 backbone + linear classifier
-(src/models/experts.py:28). Measured cost of one `mnv4_small` expert:
+Before the refactor, `HierarchicalMoE` (src/models/moe.py) instantiated one
+**full expert per parent node** — `Expert` = complete MobileNetV4 backbone +
+linear classifier (src/models/experts.py, now deleted). Measured cost of one
+`mnv4_small` expert:
 **4,367,480 parameters** (measured locally, feature dim D = 1024).
 
 At GBIF-like taxonomy proportions (~30 orders, ~1,000 families, ~13,000

@@ -139,16 +139,11 @@ class GBIFExtractor:
     def _image_urls(raw: dict) -> list[str]:
         urls: list[str] = []
         for m in raw.get("media") or []:
+            if m.get("type", "StillImage") != "StillImage":
+                continue  # never feed audio/video URLs into the image pipeline
             u = m.get("identifier") or m.get("identifierLink") or m.get("url")
-            if u and m.get("type", "StillImage") == "StillImage":
+            if u:
                 urls.append(u)
-        # Fallback to primary image field.
-        if not urls and raw.get("issues") is not None:
-            primary = raw.get("media") or []
-            if primary and isinstance(primary[0], dict):
-                u = primary[0].get("identifier")
-                if u:
-                    urls.append(u)
         return urls
 
     def _parse(self, raw: dict) -> OccurrenceRecord | None:

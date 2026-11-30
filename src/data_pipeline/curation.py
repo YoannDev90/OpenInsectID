@@ -15,7 +15,6 @@ from pathlib import Path
 class CurationConfig:
     min_resolution: int = 224
     max_aspect_ratio: float = 3.0
-    min_aspect_ratio: float = 1 / 3.0
     min_bytes: int = 1024
     expected_modes: tuple[str, ...] = ("RGB", "RGBA", "L", "P")
 
@@ -60,7 +59,7 @@ def curate_image(path: str | Path, config: CurationConfig | None = None) -> Cura
         )
 
     ratio = max(width, height) / max(min(width, height), 1)
-    if ratio > cfg.max_aspect_ratio or ratio < cfg.min_aspect_ratio:
+    if ratio > cfg.max_aspect_ratio:
         return CurationVerdict(
             str(path), False, f"extreme_aspect: {ratio:.2f}", width, height
         )

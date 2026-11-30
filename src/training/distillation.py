@@ -2,7 +2,9 @@
 
 Section 2.2 of the plan: transfer BioCLIP's biologically-informed visual
 features (pretrained on the iNaturalist tree of life) into the compact
-edge-bound cascade. The teacher is frozen; we match its softened logits.
+edge-bound cascade. ``FeatureDistillationLoss`` matches a learned projection of
+the trunk embedding to the frozen teacher embedding; ``DistillationLoss`` is
+the logit-KD alternative.
 """
 
 from __future__ import annotations
@@ -35,15 +37,48 @@ class DistillationLoss(nn.Module):
         target: torch.Tensor | None = None,
     ) -> torch.Tensor:
         t = self.temperature
+        # kl_div's default log_target=False expects probabilities, not
+        # log-probabilities; passing log_softmax(teacher) here yields NaN.
         kd = F.kl_div(
             F.log_softmax(student_logits / t, dim=-1),
-            F.log_softmax(teacher_logits / t, dim=-1),
+            F.softmax(teacher_logits / t, dim=-1),
             reduction="batchmean",
         ) * (t * t)
         if target is None or self.alpha >= 1.0:
             return self.alpha * kd
         ce = F.cross_entropy(student_logits, target, ignore_index=-100)
         return self.alpha * kd + (1.0 - self.alpha) * ce
+
+
+class FeatureDistillationLoss(nn.Module):
+    """Match student trunk features to a frozen teacher embedding space.
+
+    A small linear projection maps the student feature dimension to the
+    teacher's embedding dimension; the loss is cosine distance (default) or
+    MSE. The teacher output is detached, so gradients flow only into the
+    student trunk and the projection.
+    """
+
+    def __init__(
+        self,
+        student_dim: int,
+        teacher_dim: int,
+        mode: str = "cosine",
+    ):
+        super().__init__()
+        if mode not in ("cosine", "mse"):
+            raise ValueError("mode must be 'cosine' or 'mse'")
+        self.proj = nn.Linear(student_dim, teacher_dim, bias=False)
+        self.mode = mode
+
+    def forward(
+        self, student_features: torch.Tensor, teacher_features: torch.Tensor
+    ) -> torch.Tensor:
+        projected = self.proj(student_features)
+        teacher = teacher_features.detach().to(projected.dtype)
+        if self.mode == "cosine":
+            return (1.0 - F.cosine_similarity(projected, teacher, dim=-1)).mean()
+        return F.mse_loss(projected, teacher)
 
 
 def load_bioclip_teacher(pretrained: str = "imageomics/bioclip",

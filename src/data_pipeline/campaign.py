@@ -416,7 +416,21 @@ async def run_sample(
     """
     now = now or time.monotonic
     deadline = now() + budget_min * 60 if budget_min > 0 else None
-    keys = pl.read_parquet(census_path)["species_key"].to_list()
+    census_keys = pl.read_parquet(census_path)["species_key"].to_list()
+    # Only the top `target_species` are assigned to shards; sampling the rest
+    # would waste GBIF quota and storage because the download phase never sees
+    # them. plan_shards() takes census.head(...), so the shard keys are a
+    # census prefix and part names stay aligned with SamplingIndex.
+    shards_path = Path(census_path).with_name("shards.parquet")
+    if shards_path.exists():
+        keys = pl.read_parquet(shards_path)["species_key"].to_list()
+        if keys != census_keys[: len(keys)]:
+            raise ValueError(
+                "shards.parquet species keys must be a prefix of census order "
+                "for SamplingIndex part alignment"
+            )
+    else:
+        keys = census_keys
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(cfg.sample_concurrency)
@@ -552,7 +566,7 @@ def prepare_image(data: bytes, cfg: CampaignConfig) -> bytes | None:
     if min(w, h) < cur.min_resolution:
         return None
     ratio = max(w, h) / max(min(w, h), 1)
-    if ratio > cur.max_aspect_ratio or ratio < cur.min_aspect_ratio:
+    if ratio > cur.max_aspect_ratio:
         return None
     if cfg.image_size and max(w, h) > cfg.image_size:
         s = cfg.image_size / max(w, h)
@@ -649,7 +663,7 @@ async def _download_species(
         if data is None:
             stats["failed"] += 1
             return
-        out = prepare_image(data, cfg)
+        out = await asyncio.to_thread(prepare_image, data, cfg)
         if out is None:
             stats["rejected"] += 1
             return

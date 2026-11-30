@@ -175,4 +175,5 @@ def path_divergence(pred_path: tuple[str, ...], true_path: tuple[str, ...]) -> i
     for i, (p, t) in enumerate(zip(pred_path, true_path)):
         if p != t:
             return i
-    return len(true_path)
+    # One path may be a prefix of the other; the LCA depth is the shorter one.
+    return min(len(pred_path), len(true_path))

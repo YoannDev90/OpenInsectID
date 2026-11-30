@@ -5,7 +5,7 @@ import pytest
 
 from src.models import HierarchicalMoE, TaxonomyTree
 from src.export.onnx_export import export_module, export_moe
-from src.export.quantize import quantize_dynamic_int8
+from src.export.quantize import TFLiteINT8Converter, quantize_dynamic_int8
 
 
 RECORDS = [
@@ -47,12 +47,78 @@ def test_onnx_graph_loads_and_runs(tmp_path, model):
     assert logits.shape == (1, model.n_orders)
 
 
-def test_dynamic_int8_reduces_size_and_runs(model):
+def test_dynamic_int8_quantizes_linear_heads(model):
+    head = model.heads.species
+    q = quantize_dynamic_int8(head)
+    out = q(torch.randn(1, model.heads.feature_dim))
+    assert out.shape == (1, model.n_species)
+    assert any(
+        "quantized" in type(m).__module__ for m in q.modules()
+    ), "no module was actually quantized"
+
+
+def test_dynamic_int8_rejects_conv_trunk(model):
+    with pytest.raises(ValueError, match="convolutional trunks"):
+        quantize_dynamic_int8(model.trunk)
+
+
+def test_tflite_command_never_uses_nuo_for_quantization(tmp_path, monkeypatch):
+    import src.export.quantize as quantize
+
+    conv = TFLiteINT8Converter()
+    monkeypatch.setattr(quantize, "_is_qdq_model", lambda path: True)
+
+    # Already-QDQ input: onnx2tf preserves it; no -oiqt and no -nuo.
+    qdq_cmd = conv._build_command(
+        tmp_path / "trunk_int8.onnx", tmp_path / "out", int8=True,
+        calibration_dir=None,
+    )
+    assert "-oiqt" not in qdq_cmd and "-nuo" not in qdq_cmd
+
+    # Float conversion: no quantization flags at all.
+    float_cmd = conv._build_command(
+        tmp_path / "trunk.onnx", tmp_path / "out", int8=False,
+        calibration_dir=None,
+    )
+    assert "-oiqt" not in float_cmd and "-nuo" not in float_cmd
+
+
+def test_tflite_command_adds_integer_quantization_with_calibration(
+    tmp_path, monkeypatch
+):
+    import src.export.quantize as quantize
+
+    calib = tmp_path / "calib"
+    calib.mkdir()
+    (calib / "a.npy").write_bytes(b"x")
+    monkeypatch.setattr(quantize, "_onnx_input_name", lambda path: "image")
+
+    cmd = TFLiteINT8Converter()._build_command(
+        tmp_path / "trunk.onnx", tmp_path / "out", int8=True,
+        calibration_dir=calib,
+    )
+    assert "-oiqt" in cmd and "-nuo" not in cmd
+    i = cmd.index("-cind")
+    assert cmd[i + 1] == "image" and cmd[i + 2].endswith("a.npy")
+
+
+def test_tflite_int8_without_qdq_or_calibration_raises(tmp_path, monkeypatch):
+    import src.export.quantize as quantize
+
+    monkeypatch.setattr(quantize, "_is_qdq_model", lambda path: False)
+    with pytest.raises(ValueError, match="QDQ"):
+        TFLiteINT8Converter()._build_command(
+            tmp_path / "trunk.onnx", tmp_path / "out", int8=True,
+            calibration_dir=None,
+        )
+
+
+def test_export_module_restores_training_mode(tmp_path):
     pytest.importorskip("onnx")
-    trunk = model.trunk
-    q = quantize_dynamic_int8(trunk)
-    out = q(torch.randn(1, 3, 224, 224))
-    assert out.shape == (1, model.heads.feature_dim)
+    module = torch.nn.Sequential(torch.nn.Linear(4, 2))
+    module.train()
+    export_module(module, tmp_path / "module.onnx", (4,))
+    assert module.training
 
 
 def test_head_export_is_features_to_logits(tmp_path, model):

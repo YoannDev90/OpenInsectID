@@ -23,8 +23,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-export = ["onnx>=1.16", "onnxruntime>=1.18"]
-test = ["pytest>=8.0"]
+export = ["onnx>=1.16", "onnxruntime>=1.18", "onnxscript>=0.1"]
+test = [
+    "pytest>=8.0",
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+    "onnxscript>=0.1",
+]
 
 [tool.setuptools]
 # Make `src` the importable root package: `from src.models import ...`.
