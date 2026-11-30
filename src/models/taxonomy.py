@@ -8,6 +8,7 @@ helpers used by the hierarchical loss.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -31,12 +32,19 @@ class TaxonomyTree:
     family and genus names are unique enough to use as class keys.
     """
 
-    def __init__(self, records: Iterable[SpeciesRecord | tuple[str, str, str, str]]):
+    def __init__(
+        self,
+        records: Iterable[SpeciesRecord | tuple[str, str, str, str]],
+        species_keys: dict[str, int] | None = None,
+    ):
         # order -> family -> genus -> [species]
         self._tree: dict[str, dict[str, dict[str, list[str]]]] = {}
         self._family_owner: dict[str, str] = {}  # family -> order
         self._genus_owner: dict[str, tuple[str, str]] = {}  # genus -> (order, family)
         self._species_owner: dict[str, tuple[str, str, str]] = {}  # species -> path
+        # Optional GBIF speciesKey mapping: names are display labels, but a
+        # stable key protects against synonym/revision drift.
+        self._species_keys = dict(species_keys or {})
 
         for rec in records:
             if not isinstance(rec, SpeciesRecord):
@@ -92,6 +100,12 @@ class TaxonomyTree:
     def num_species(self) -> int:
         return len(self._species_owner)
 
+    def species_key(self, species: str) -> int | None:
+        return self._species_keys.get(species)
+
+    def species_keys(self) -> dict[str, int]:
+        return dict(self._species_keys)
+
     def expert_groups(self, level: str) -> dict[str, list[str]]:
         """Map each parent node to the class list its head must discriminate.
 
@@ -119,7 +133,7 @@ class TaxonomyTree:
     # -- serialisation -------------------------------------------------------
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "orders": {
                 o: {
                     f: {g: sp for g, sp in genera.items()}
@@ -128,6 +142,14 @@ class TaxonomyTree:
                 for o, families in self._tree.items()
             }
         }
+        if self._species_keys:
+            payload["species_keys"] = dict(sorted(self._species_keys.items()))
+        return payload
+
+    def hash(self) -> str:
+        """Stable content hash for app/model label-space versioning."""
+        payload = json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @classmethod
     def from_dict(cls, payload: dict) -> "TaxonomyTree":
@@ -137,7 +159,7 @@ class TaxonomyTree:
                 for g, species in genera.items():
                     for s in species:
                         records.append((o, f, g, s))
-        return cls(records)
+        return cls(records, species_keys=payload.get("species_keys"))
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False))
@@ -157,13 +179,26 @@ class TaxonomyTree:
         order would give different label spaces (hence different models) on
         otherwise identical runs.
         """
+        columns = ["order", "family", "genus", "species"]
+        has_key = "species_key" in df.columns
+        if has_key:
+            columns.append("species_key")
         rows = (
-            df.select(["order", "family", "genus", "species"])
+            df.select(columns)
             .unique()
-            .sort(["order", "family", "genus", "species"])
-            .iter_rows()
+            .sort(columns)
+            .iter_rows(named=True)
         )
-        return cls(tuple(r) for r in rows)
+        records: list[tuple[str, str, str, str]] = []
+        keys: dict[str, int] = {}
+        for r in rows:
+            records.append((r["order"], r["family"], r["genus"], r["species"]))
+            if has_key and r["species_key"] is not None:
+                try:
+                    keys.setdefault(r["species"], int(r["species_key"]))
+                except (TypeError, ValueError):
+                    pass
+        return cls(records, species_keys=keys)
 
 
 def path_divergence(pred_path: tuple[str, ...], true_path: tuple[str, ...]) -> int:

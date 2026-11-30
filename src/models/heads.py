@@ -89,11 +89,25 @@ class CascadeHeads(nn.Module):
             )
             self.register_buffer(f"range_{lvl}", cum, persistent=True)
 
+        # Post-hoc calibration temperatures. They are buffers so they travel
+        # with the checkpoint and can be written to the export manifest; 1.0
+        # means "uncalibrated" and leaves routing unchanged.
+        for lvl in LEVELS:
+            self.register_buffer(f"temp_{lvl}", torch.tensor(1.0))
+
     # ---------------------------------------------------------------- helpers
 
     def _project(self, z: torch.Tensor, level: str) -> torch.Tensor:
         proj = self.projections[level] if level in self.projections else None
         return self.dropout(proj(z) if proj is not None else z)
+
+    def temperature(self, level: str) -> float:
+        return float(getattr(self, f"temp_{level}"))
+
+    def set_temperature(self, level: str, value: float) -> None:
+        if level not in LEVELS:
+            raise ValueError(f"unknown level {level!r}")
+        getattr(self, f"temp_{level}").fill_(float(value))
 
     def child_range(self, level: str, parent_idx: int) -> tuple[int, int]:
         """Global [start, end) child range of a parent at ``level``."""

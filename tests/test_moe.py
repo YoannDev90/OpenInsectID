@@ -282,3 +282,39 @@ def test_shared_trunk_params_stay_small():
     # 40 genera x a full backbone each would be ~175M; heads are ~D*classes.
     assert n < 20e6, f"too many params: {n/1e6:.1f}M"
     assert n > d * classes * 0.9  # heads alone are at least D*classes
+
+
+def test_beam_width_recovers_a_wrong_order():
+    """A width-2 beam keeps the second order and wins on the full path."""
+    tree = TaxonomyTree([
+        ("A", "F0", "G0", "S0"), ("A", "F1", "G1", "S1"),
+        ("B", "F2", "G2", "S2"), ("B", "F3", "G3", "S3"),
+    ])
+    m = HierarchicalMoE(
+        tree, backbone_name="mnv4_small", width_mult=0.25, head_dim=8,
+        tau_order=0.4, tau_levels=(0.0, 0.0, 0.0, 0.0),
+        top_k_orders=1, beam_width=2,
+    )
+    with torch.no_grad():
+        m.heads.order.weight.zero_()
+        m.heads.order.bias.copy_(torch.tensor([0.0, 0.1]))  # B is top-1
+        m.heads.family.weight.zero_()
+        # A's families are near-certain; B's families are a coin flip.
+        m.heads.family.bias.copy_(torch.tensor([5.0, -5.0, -0.5, -0.5]))
+
+    x = torch.randn(1, 3, 224, 224)
+    res2 = m.route(x)
+    assert res2.path[0].name == "A" and res2.complete
+
+    res1 = m.route(x, beam_width=1)
+    assert res1.path[0].name == "B"
+
+
+def test_config_roundtrip_rebuilds_identical_state_keys(tree):
+    m = HierarchicalMoE(
+        tree, backbone_name="mnv4_small", width_mult=0.25,
+        head_dim=16, head_dropout=0.1, pooling="gem", beam_width=2,
+    )
+    rebuilt = HierarchicalMoE(tree, **m.config())
+    assert set(rebuilt.state_dict()) == set(m.state_dict())
+    assert rebuilt.heads.projections.keys() == m.heads.projections.keys()

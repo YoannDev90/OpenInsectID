@@ -576,30 +576,35 @@ def prepare_image(data: bytes, cfg: CampaignConfig) -> bytes | None:
     """
     from io import BytesIO
 
-    from PIL import Image, UnidentifiedImageError
+    from PIL import Image, ImageOps, UnidentifiedImageError
 
+    cur = cfg.curation
     try:
         img = Image.open(BytesIO(data))
+        # Draft before loading: JPEG decoders can emit a 1/2, 1/4 or 1/8
+        # decode. Keep >= 2x the curation floor so the decoded short side
+        # never forces an upscale back to 224 px.
+        if cfg.image_size and img.format == "JPEG":
+            try:
+                img.draft(
+                    "RGB", (max(cfg.image_size, 2 * cur.min_resolution),) * 2
+                )
+                if min(img.size) < cur.min_resolution:
+                    img = Image.open(BytesIO(data))
+            except (OSError, ValueError):
+                img = Image.open(BytesIO(data))
+        # EXIF orientation must be applied after the draft decode so the
+        # stored image is upright without losing the draft speed-up.
+        img = ImageOps.exif_transpose(img)
         w, h = img.size
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         return None
-    cur = cfg.curation
     if min(w, h) < cur.min_resolution:
         return None
     ratio = max(w, h) / max(min(w, h), 1)
     if ratio > cur.max_aspect_ratio:
         return None
     if cfg.image_size and max(w, h) > cfg.image_size:
-        # JPEG decoders can emit a 1/2, 1/4 or 1/8 decode directly. Keep at
-        # least 2x the curation floor so the decoded short side never forces
-        # an upscale back to 224 px.
-        if img.format == "JPEG" and min(w, h) >= 2 * cur.min_resolution:
-            try:
-                img.draft("RGB", (max(cfg.image_size, 2 * cur.min_resolution),) * 2)
-                if min(img.size) < cur.min_resolution:
-                    img = Image.open(BytesIO(data))
-            except (OSError, ValueError):
-                img = Image.open(BytesIO(data))
         try:
             img.load()
         except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
@@ -688,6 +693,19 @@ async def _download_species(
         if tuple(ImageDownloader.safe_segment(r[k]) for k in _LINEAGE_KEYS) == base
     ]
     species_dir = root.joinpath(*base)
+    species_dir.mkdir(parents=True, exist_ok=True)
+    # Sidecar keeps the stable GBIF speciesKey next to the images; the shard
+    # manifest walks the tree later and cannot recover it from names alone.
+    key_file = species_dir / ".species_key"
+    if not key_file.exists():
+        key_file.write_text(str(species_key))
+    # GBIF occurrence id per source URL: near-duplicate images from one
+    # occurrence must stay on the same side of the train/val split.
+    occurrence_by_url = {}
+    for r in rows:
+        occ = r.get("gbif_id") or r.get("occurrence_id")
+        if occ:
+            occurrence_by_url.setdefault(r["url"], str(occ))
     existing = len(list(species_dir.glob("*.jpg"))) if species_dir.exists() else 0
     need = cfg.max_images_per_species - existing
     if need <= 0:
@@ -726,7 +744,11 @@ async def _download_species(
                 return
             digest = hashlib.sha256(out).hexdigest()
             dest = species_dir / f"{digest}.jpg"
+            occ_id = occurrence_by_url.get(url)
+            occ_file = dest.with_suffix(".occ")
             if dest.exists():
+                if occ_id and not occ_file.exists():
+                    occ_file.write_text(occ_id)
                 stats["duplicate"] += 1
                 return
             if saved >= need:
@@ -735,6 +757,8 @@ async def _download_species(
             tmp = dest.with_name(dest.name + ".tmp")
             tmp.write_bytes(out)
             tmp.replace(dest)
+            if occ_id:
+                occ_file.write_text(occ_id)
             saved += 1
             stats["ok"] += 1
             if not guard.add_bytes(len(out)):
@@ -893,16 +917,32 @@ def write_shard_manifest(shard_dir: str | Path) -> Path:
         if len(rel.parts) != 5:
             continue  # order/family/genus/species/hash.jpg only
         o, f, g, s, _name = rel.parts
-        rows.append(
-            {
-                "image_path": rel.as_posix(),
-                "order": o,
-                "family": f,
-                "genus": g,
-                "species": s,
-            }
-        )
-    df = pl.DataFrame(rows, schema=MANIFEST_SCHEMA)
+        row = {
+            "image_path": rel.as_posix(),
+            "order": o,
+            "family": f,
+            "genus": g,
+            "species": s,
+        }
+        key_file = p.parent / ".species_key"
+        if key_file.exists():
+            try:
+                row["species_key"] = int(key_file.read_text().strip())
+            except (OSError, ValueError):
+                pass
+        occ_file = p.with_suffix(".occ")
+        if occ_file.exists():
+            try:
+                row["occurrence_id"] = occ_file.read_text().strip() or None
+            except OSError:
+                pass
+        rows.append(row)
+    schema = dict(MANIFEST_SCHEMA)
+    if any("species_key" in r for r in rows):
+        schema["species_key"] = pl.Int64
+    if any("occurrence_id" in r for r in rows):
+        schema["occurrence_id"] = pl.Utf8
+    df = pl.DataFrame(rows, schema=schema)
     return write_parquet_atomic(df, root / "manifest.parquet")
 
 
@@ -923,7 +963,9 @@ def merge_manifests(
         df = pl.read_parquet(path)
         frames.append(df.with_columns(pl.lit(slug, dtype=pl.Utf8).alias("shard")))
     if frames:
-        out = pl.concat(frames, how="vertical_relaxed")
+        # Shards may differ by optional columns (species_key/occurrence_id
+        # sidecars are written per species/occurrence), so union the schema.
+        out = pl.concat(frames, how="diagonal_relaxed")
     else:
         out = pl.DataFrame(schema={**MANIFEST_SCHEMA, "shard": pl.Utf8})
     write_parquet_atomic(out, out_path)

@@ -238,7 +238,8 @@ Mobile options (app side, decision left to the app work):
 - **A — uniform**: all 5 modules as INT8 `.tflite` (existing 03 chain, GPU
   delegate on the trunk).
 - **B — lighter** (recommended): trunk as INT8 `.tflite`, heads shipped as raw
-  FP16 matrices (`.npz`: W, b) applied with 4 small matmuls in Kotlin. Avoids
+  FP16 matrices (`.npz`: W, b, plus the `head_dim` projection when enabled)
+  applied with 4 small matmuls in Kotlin. Avoids
   head quantization error at 40k logits and drops 4 interpreters; total device
   footprint ~4.4 MB (INT8 trunk) + ~110 MB FP16 heads (~55 MB INT8 if size
   matters — see `head_dim`).
@@ -256,6 +257,10 @@ Data-side consequences of the chosen scale (drives the data-phase flags):
 | Download wall time (CPU, ~25 img/s aggregate) | ~65-80 h | **~7-10 runs** (12 h session cap), resumable per file (downloader.py already skips existing) |
 | GBIF sampling requests | 40k (1/species) | ~2-3 h at polite rate -> 1-2 runs; load-dependent 429s absorbed by AIMD pacing + patient retries (v4 died on the first throttle storm) |
 | Training (T4, batch 128, ~400-600 img/s measured target) | ~3-4 h/epoch @ 6 M images, ~1.5x with mixup | **10-12 epochs = 45-70 h GPU** vs ~30 h quota (6 x 5 h) |
+
+The training row is the original small-backbone planning estimate; the
+production notebooks use `mnv4_medium` 0.75, batch 64 and 12 epochs (section
+15), with resume checkpoints across Kaggle sessions.
 
 The download estimate assumes host-aware pacing: iNaturalist's open-data S3
 (about half of GBIF insect media) is bulk storage (64 req/s) and serves
@@ -301,3 +306,53 @@ probe on the first real tranche (actual img/s decides):
    options of section 9 — validate?
 4. Image storage size: 320 px (~168 GB, more aug headroom) vs 256 px (~108 GB,
    single dataset + shards fewer)? Recommendation: 320 px.
+
+## 12. Post-review corrections (implemented)
+
+The following issues were found in the first implementation and are now fixed
+in code; this section is the current contract, the earlier sections are kept
+for rationale/history.
+
+1. **Preprocessing lives in the trunk.** `MobileNetV4` registers ImageNet
+   `input_mean`/`input_std` buffers and normalizes internally. The dataset
+   returns `[0,1]` CHW tensors only, and the ONNX trunk graph includes the
+   normalization, so Android cannot silently use a different recipe.
+2. **GeM pooling** (`pooling="gem"`, learnable `p`) is the default for the
+   backbone instead of global average pooling; `avg` remains selectable.
+3. **Capacity:** production notebooks use `mnv4_medium` with `width_mult=0.75`
+   and `head_dim=256` (~38M total parameters), not `mnv4_small` with 1024-d
+   heads.
+4. **Beam search at every level.** `HierarchicalMoE.beam_width` (default 3)
+   replaces the order-only Top-2 route; order probabilities are temperature-
+   scaled before `topk_with_threshold`. The export manifest carries
+   `beam_width`, `top_k_orders`, per-level temperatures and thresholds.
+5. **Calibration instead of magic thresholds.** `src.training.calibration`
+   fits per-level temperatures and selects thresholds for a target precision;
+   notebook 02 runs it on validation and ships `calibration.json`. Energy
+   scores are available for open-set rejection.
+6. **Split leakage:** `build_dataloaders(..., group_column="occurrence_id")`
+   groups rows by occurrence before the stratified split; near-duplicate
+   images from one GBIF occurrence cannot straddle train/val.
+7. **Class imbalance:** `class_balanced=True` enables a species-balanced
+   `WeightedRandomSampler`; `class_balance_power` controls its strength.
+8. **Loss defaults:** `TrainConfig.level_weights=(2,2,2,1)` and
+   `focal_alpha=1.0`; Mixup is off for fine-grained insects unless ablated.
+9. **Augmentation:** RandomResizedCrop-style scale/aspect jitter replaces the
+   plain resize (train only); eval is resize + center crop.
+10. **Image decoding:** `prepare_image` applies EXIF orientation after the
+    draft JPEG decode (keeping the draft speed-up), and never upscales small
+    source images.
+11. **Label-space stability:** `TaxonomyTree` accepts an optional GBIF
+    `speciesKey` mapping (carried through a `.species_key` sidecar and the
+    manifest), exposes `species_keys()`, and includes the mapping in its
+    content `hash()`. Names remain display labels; the export manifest carries
+    both names and keys.
+12. **Export honesty:** the manifest carries `schema_version`,
+    `preprocessing`, `taxonomy_hash`, `species_keys`, `head_layout` (including
+    whether the per-level projection is present), and `routing`. Head matrices
+    are exported with their projection, not just the final `Linear`.
+13. **Checkpoint config:** `moe_state.pt` is a dict with `model`,
+    `model_config`, `image_size` and `calibration`; notebook 03 reconstructs
+    the exact architecture instead of assuming `mnv4_small`.
+14. **Metrics:** `Trainer` reports per-level accuracy plus macro-recall and
+    species top-5 on validation; `evaluate_cascade` measures the full path.

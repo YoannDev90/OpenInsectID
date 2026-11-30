@@ -20,6 +20,26 @@ import math
 import torch
 import torch.nn as nn
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class GeM(nn.Module):
+    """Generalized mean pooling: ``(mean(x**p))**(1/p)``.
+
+    Keeps more spatial detail than average pooling, which matters for
+    fine-grained species where diagnostic marks are small and local.
+    """
+
+    def __init__(self, p: float = 3.0, eps: float = 1e-6):
+        super().__init__()
+        self.p = nn.Parameter(torch.tensor(float(p)))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        p = self.p.clamp(1.0, 8.0)
+        return x.clamp_min(self.eps).pow(p).mean((-2, -1)).pow(1.0 / p)
+
 
 def make_divisible(v: float, divisor: int = 8, min_value: int | None = None) -> int:
     """Round channel count to the nearest multiple of ``divisor`` (MobileNet convention)."""
@@ -131,12 +151,36 @@ BACKBONE_TABLES = {
 
 
 class MobileNetV4(nn.Module):
-    """MobileNetV4-style UIB stack returning pooled features of shape (B, head)."""
+    """MobileNetV4-style UIB stack returning pooled features of shape (B, head).
 
-    def __init__(self, cfg: dict, width_mult: float = 1.0):
+    Inputs are float images in ``[0, 1]``; ImageNet normalization is part of
+    the module (and therefore of the exported ONNX graph) so training and
+    on-device inference cannot drift. ``pooling="gem"`` is the default because
+    global average pooling discards too much fine-grained evidence.
+    """
+
+    def __init__(
+        self,
+        cfg: dict,
+        width_mult: float = 1.0,
+        pooling: str = "gem",
+        input_mean: tuple[float, float, float] = IMAGENET_MEAN,
+        input_std: tuple[float, float, float] = IMAGENET_STD,
+    ):
         super().__init__()
         stem = make_divisible(cfg["stem"] * width_mult)
         head = make_divisible(cfg["head"] * max(width_mult, 0.75))
+
+        self.register_buffer(
+            "input_mean", torch.tensor(input_mean).view(1, 3, 1, 1)
+        )
+        self.register_buffer("input_std", torch.tensor(input_std).view(1, 3, 1, 1))
+        if pooling == "gem":
+            self.pool = GeM()
+        elif pooling == "avg":
+            self.pool = None
+        else:
+            raise ValueError(f"unknown pooling {pooling!r}; use 'gem' or 'avg'")
 
         self.stem = ConvBNAct(3, stem, 3, 2)
 
@@ -154,18 +198,22 @@ class MobileNetV4(nn.Module):
         self.out_channels = head
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = (x - self.input_mean) / self.input_std
         x = self.stem(x)
         x = self.blocks(x)
         x = self.head_conv(x)
-        # Global average pooling as a plain mean: mathematically identical to
-        # AdaptiveAvgPool2d(1), but AdaptiveAvgPool2d's backward pass is one
-        # of the CUDA ops PyTorch flags as nondeterministic — it raises under
-        # torch.use_deterministic_algorithms(True), which the trainer enables.
-        return x.mean((-2, -1))
+        # Plain mean is deterministic under torch.use_deterministic_algorithms
+        # (AdaptiveAvgPool2d's CUDA backward is not).
+        return x.mean((-2, -1)) if self.pool is None else self.pool(x)
 
 
 class TimmBackbone(nn.Module):
-    """Thin wrapper exposing a uniform ``out_channels`` API over a timm model."""
+    """Thin wrapper exposing a uniform ``out_channels`` API over a timm model.
+
+    timm models expect their own data-config normalization; the wrapper
+    resolves it from the model and embeds it as buffers, so the exported ONNX
+    graph still consumes ``[0, 1]`` images.
+    """
 
     def __init__(self, name: str, pretrained: bool = False, **kwargs):
         super().__init__()
@@ -185,9 +233,18 @@ class TimmBackbone(nn.Module):
                 f"timm model '{name}' exposes no num_features; "
                 "cannot use it as a feature trunk"
             )
+        mean, std = IMAGENET_MEAN, IMAGENET_STD
+        try:
+            data_cfg = timm.data.resolve_model_data_config(self.model)
+            mean = tuple(data_cfg.get("mean", mean))
+            std = tuple(data_cfg.get("std", std))
+        except (AttributeError, KeyError, ValueError):
+            pass
+        self.register_buffer("input_mean", torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer("input_std", torch.tensor(std).view(1, 3, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features = self.model(x)
+        features = self.model((x - self.input_mean) / self.input_std)
         if features.dim() != 2:
             raise RuntimeError(
                 "timm backbone did not return pooled (B, D) features; "
@@ -203,13 +260,18 @@ def build_backbone(name: str = "mnv4_small", width_mult: float = 1.0, **kwargs):
     - ``timm:<model>``: any timm model (requires timm), e.g. ``timm:mobilenetv5_base``.
     """
     if name.startswith("timm:"):
+        # width_mult / pooling are native-backbone options; timm owns its
+        # architecture and preprocessing recipe.
+        kwargs.pop("width_mult", None)
+        kwargs.pop("pooling", None)
         return TimmBackbone(name[len("timm:") :], **kwargs)
     if name not in BACKBONE_TABLES:
         raise ValueError(
             f"Unknown backbone '{name}'. Available: {sorted(BACKBONE_TABLES)} "
             "or 'timm:<model_name>'."
         )
-    return MobileNetV4(BACKBONE_TABLES[name], width_mult=width_mult)
+    kwargs.pop("width_mult", None)  # explicit argument wins
+    return MobileNetV4(BACKBONE_TABLES[name], width_mult=width_mult, **kwargs)
 
 
 def count_parameters(module: nn.Module) -> int:

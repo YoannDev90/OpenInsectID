@@ -72,6 +72,44 @@ def export_module(
     return out_path
 
 
+def export_head_matrices(model, out_dir: str | Path) -> dict[str, Path]:
+    """Export each head as raw FP16 matrices, including optional projection.
+
+    With ``head_dim`` enabled the on-device head is a two-stage linear:
+    ``features -> projection -> head``. Saving only ``head.weight`` would
+    silently skip the projection and produce wrong logits.
+    """
+    import numpy as np
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for level in ("order", "family", "genus", "species"):
+        head = getattr(model.heads, level)
+        if head is None:
+            continue
+        module = model.heads.export_head(level)
+        projection = None
+        if isinstance(module, torch.nn.Sequential):
+            projection = module[0]
+            head = module[-1]
+        arrays = {
+            "weight": head.weight.detach().cpu().numpy().astype(np.float16),
+            "bias": head.bias.detach().cpu().numpy().astype(np.float16),
+        }
+        if projection is not None:
+            arrays["projection_weight"] = (
+                projection.weight.detach().cpu().numpy().astype(np.float16)
+            )
+            arrays["projection_bias"] = (
+                projection.bias.detach().cpu().numpy().astype(np.float16)
+            )
+        path = out_dir / f"head_{level}.npz"
+        np.savez(path, **arrays)
+        paths[level] = path
+    return paths
+
+
 def export_moe(
     model,
     out_dir: str | Path,
@@ -89,9 +127,24 @@ def export_moe(
     paths: dict[str, Path] = {}
     feature_dim = int(model.heads.feature_dim)
     manifest = {
+        "schema_version": 2,
         "image_size": image_size,
         "feature_dim": feature_dim,
         "modules": {},
+        "preprocessing": model.preprocessing(),
+        "taxonomy_hash": model.tree.hash(),
+        "species_keys": model.tree.species_keys(),
+        "model_config": model.config(),
+        "routing": {
+            "tau_order": model.tau_order,
+            "tau_levels": list(model.tau_levels),
+            "top_k_orders": model.top_k_orders,
+            "beam_width": model.beam_width,
+            "temperatures": {
+                level: model.heads.temperature(level)
+                for level in ("order", "family", "genus", "species")
+            },
+        },
     }
 
     for name, module in model.export_modules():
@@ -120,6 +173,15 @@ def export_moe(
         "family": model.family_names,
         "genus": model.genus_names,
         "species": model.species_names,
+    }
+    manifest["head_layout"] = {
+        level: {
+            "input_dim": feature_dim,
+            "hidden_dim": model.heads.head_dim,
+            "projection": level in model.heads.projections,
+            "num_classes": model.heads.sizes[level],
+        }
+        for level in ("order", "family", "genus", "species")
     }
     # Child ranges: for level L with parents at level P, parent p owns the
     # head rows [ranges[p], ranges[p+1]) — the on-device slicing index.

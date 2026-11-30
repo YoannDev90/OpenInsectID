@@ -54,12 +54,12 @@ class FocalLoss(nn.Module):
 class HierarchicalCrossEntropy(nn.Module):
     """Weighted sum of per-level cross-entropy.
 
-    ``level_weights`` implements the taxonomic penalty schedule: a mistake at
-    the order level is weighted far more heavily than a mistake at the species
-    level (w_order >> w_species).
+    ``level_weights`` weights each taxonomic level. The default (2, 2, 2, 1)
+    keeps the species head from being starved; raise the order weight when a
+    high-level mistake is much costlier than a species mistake.
     """
 
-    def __init__(self, level_weights: tuple[float, ...] = (8.0, 4.0, 2.0, 1.0)):
+    def __init__(self, level_weights: tuple[float, ...] = (2.0, 2.0, 2.0, 1.0)):
         super().__init__()
         if len(level_weights) != 4:
             raise ValueError("Need exactly 4 level weights (order,family,genus,species)")
@@ -159,9 +159,9 @@ class CombinedTaxonomicLoss(nn.Module):
 
     def __init__(
         self,
-        level_weights: tuple[float, ...] = (8.0, 4.0, 2.0, 1.0),
+        level_weights: tuple[float, ...] = (2.0, 2.0, 2.0, 1.0),
         focal_gamma: float = 2.0,
-        focal_alpha: float = 0.25,
+        focal_alpha: float = 1.0,
         lambda_cost: float = 1.0,
         species_paths: torch.Tensor | None = None,
     ):

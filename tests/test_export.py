@@ -154,3 +154,36 @@ def test_head_export_is_features_to_logits(tmp_path, model):
         None, {"features": torch.randn(1, model.heads.feature_dim).numpy()}
     )[0]
     assert logits.shape == (1, model.n_species)
+
+
+def test_manifest_carries_preprocessing_routing_and_layout(tmp_path, model):
+    import json
+
+    pytest.importorskip("onnx")
+    export_moe(model, tmp_path, image_size=224)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["schema_version"] == 2
+    assert manifest["preprocessing"]["input_range"] == [0.0, 1.0]
+    assert manifest["preprocessing"]["mean"] is not None
+    assert manifest["routing"]["beam_width"] >= 1
+    assert set(manifest["routing"]["temperatures"]) == {
+        "order", "family", "genus", "species"
+    }
+    assert manifest["head_layout"]["species"]["num_classes"] == model.n_species
+    assert len(manifest["taxonomy_hash"]) == 64
+
+
+def test_head_matrices_include_projection_when_head_dim_is_set(tmp_path):
+    import numpy as np
+
+    from src.export import export_head_matrices
+
+    tree = TaxonomyTree(RECORDS)
+    m = HierarchicalMoE(
+        tree, backbone_name="mnv4_small", width_mult=0.25, head_dim=8
+    )
+    paths = export_head_matrices(m, tmp_path)
+    assert set(paths) == {"order", "family", "genus", "species"}
+    arrays = np.load(paths["species"])
+    assert arrays["weight"].shape == (m.n_species, 8)
+    assert arrays["projection_weight"].shape == (8, m.heads.feature_dim)

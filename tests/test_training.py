@@ -392,3 +392,56 @@ def test_checkpoint_restores_all_rng_streams(tmp_path):
     assert torch.equal(expected[0], got[0])
     assert expected[1] == got[1]
     assert np.array_equal(expected[2], got[2])
+
+
+def test_grouped_split_never_separates_an_occurrence():
+    from src.training.dataset import grouped_split_indices
+
+    species = ["spA"] * 6 + ["spB"] * 6
+    groups = ["a1", "a1", "a2", "a2", "a3", "a3",
+              "b1", "b1", "b2", "b2", "b3", "b3"]
+    train_idx, val_idx = grouped_split_indices(species, groups, 0.3, seed=0)
+    assert train_idx and val_idx
+    for group in set(groups):
+        rows = {i for i, g in enumerate(groups) if g == group}
+        assert rows <= set(train_idx) or rows <= set(val_idx)
+
+
+def test_build_dataloaders_class_balanced_sampler(tmp_path):
+    from torch.utils.data import WeightedRandomSampler
+
+    from src.training import build_dataloaders, train_transform
+
+    mpath, root = _write_tiny_manifest(tmp_path, n=8)
+    train_loader, _val, _tree = build_dataloaders(
+        mpath, root, batch_size=4, val_fraction=0.25, num_workers=0,
+        transform=train_transform(image_size=64), seed=0,
+        class_balanced=True, class_balance_power=0.5,
+    )
+    assert isinstance(train_loader.sampler, WeightedRandomSampler)
+    batch = next(iter(train_loader))
+    assert batch["image"].shape[0] == 4
+
+
+def test_trainer_reports_macro_and_cascade_metrics(tmp_path):
+    from src.models import HierarchicalMoE
+    from src.training import (
+        Trainer, TrainConfig, build_dataloaders, train_transform,
+    )
+
+    mpath, root = _write_tiny_manifest(tmp_path, n=8)
+    train_loader, val_loader, tree = build_dataloaders(
+        mpath, root, batch_size=8, val_fraction=0.25,
+        num_workers=0, transform=train_transform(image_size=224), seed=0,
+    )
+    model = HierarchicalMoE(tree, backbone_name="mnv4_small")
+    cfg = TrainConfig(epochs=1, device="cpu", use_amp=False, log_every=1)
+    trainer = Trainer(model, cfg)
+    history = trainer.fit(train_loader, val_loader)
+    va = history["val"][0]
+    assert 0.0 <= va.macro_species <= 1.0
+    assert 0.0 <= va.top5_species <= 1.0
+    expected = min(2, len(val_loader.dataset))
+    cascade = trainer.evaluate_cascade(val_loader, max_samples=2)
+    assert cascade["n"] == float(expected)
+    assert 0.0 <= cascade["path"] <= 1.0

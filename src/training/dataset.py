@@ -21,17 +21,18 @@ from __future__ import annotations
 
 import copy
 import random
+from collections import Counter
 from pathlib import Path
 
 import torch
-from PIL import Image
-from torch.utils.data import DataLoader, Dataset, Subset
+from PIL import Image, ImageOps
+from torch.utils.data import DataLoader, Dataset, Subset, WeightedRandomSampler
 
 from ..models.taxonomy import TaxonomyTree
 
 
 def _pil_to_tensor(img: Image.Image) -> torch.Tensor:
-    """HWC uint8 PIL -> CHW float in [0,1]. Normalisation is applied on GPU."""
+    """HWC uint8 PIL -> CHW float in [0,1]. The trunk owns mean/std."""
     import numpy as np
 
     arr = np.asarray(img, dtype="float32") / 255.0
@@ -101,7 +102,8 @@ class InsectDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         row = self.df.row(idx, named=True)
-        img = Image.open(self._root_for(row) / row["image_path"]).convert("RGB")
+        img = Image.open(self._root_for(row) / row["image_path"])
+        img = ImageOps.exif_transpose(img).convert("RGB")
         if self.transform is not None:
             img = self.transform(img)
         else:
@@ -161,6 +163,66 @@ def stratified_split_indices(
     return train_idx, val_idx
 
 
+def grouped_split_indices(
+    species: list[str],
+    groups: list[str],
+    val_fraction: float,
+    seed: int = 42,
+) -> tuple[list[int], list[int]]:
+    """Species-stratified split that never separates rows of one group.
+
+    GBIF occurrences often carry several near-duplicate images; a random row
+    split leaks them into both sides and inflates validation accuracy. Groups
+    (``occurrence_id``, photographer, etc.) stay entirely in train or val.
+    Species with only one group go to train so the group is not broken.
+    """
+    by_species: dict[str, dict[str, list[int]]] = {}
+    for i, (sp, group) in enumerate(zip(species, groups)):
+        by_species.setdefault(sp, {}).setdefault(str(group), []).append(i)
+
+    rng = random.Random(seed)
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    for sp in sorted(by_species):
+        group_rows = list(by_species[sp].items())
+        if len(group_rows) < 2:
+            for _group, rows in group_rows:
+                train_idx.extend(rows)
+            continue
+        rng.shuffle(group_rows)
+        target = max(1, int(round(sum(len(r) for _, r in group_rows) * val_fraction)))
+        val_count = 0
+        val_groups: set[str] = set()
+        # Leave at least one group for training; stop once the target is met.
+        for group, rows in group_rows[:-1]:
+            if val_count >= target:
+                break
+            val_groups.add(group)
+            val_idx.extend(rows)
+            val_count += len(rows)
+        if not val_groups:
+            group, rows = group_rows[0]
+            val_groups.add(group)
+            val_idx.extend(rows)
+        for group, rows in group_rows:
+            if group not in val_groups:
+                train_idx.extend(rows)
+
+    if len(species) > 1:
+        if not val_idx:
+            val_idx.append(train_idx.pop())
+        if not train_idx:
+            train_idx.append(val_idx.pop())
+    return train_idx, val_idx
+
+
+def _class_balanced_weights(
+    species: list[str], indices: list[int], power: float = 0.5
+) -> list[float]:
+    counts = Counter(species[i] for i in indices)
+    return [1.0 / (counts[species[i]] ** power) for i in indices]
+
+
 def build_dataloaders(
     manifest_path: str | Path,
     image_root: str | Path,
@@ -171,6 +233,9 @@ def build_dataloaders(
     val_transform=None,
     seed: int = 42,
     tree: TaxonomyTree | None = None,
+    group_column: str | None = "occurrence_id",
+    class_balanced: bool = False,
+    class_balance_power: float = 0.5,
 ) -> tuple[DataLoader, DataLoader, TaxonomyTree]:
     """Split the manifest into train/val by species-stratified rows.
 
@@ -178,12 +243,30 @@ def build_dataloaders(
     validation subset and should be deterministic (``eval_transform``); when
     omitted it falls back to ``transform`` for backwards compatibility.
 
+    When ``group_column`` exists (e.g. ``occurrence_id``), all images from one
+    occurrence stay on the same side: near-duplicate GBIF images otherwise leak
+    into validation and inflate accuracy. ``class_balanced`` enables a
+    species-balanced WeightedRandomSampler for the long tail.
+
     Returns (train_loader, val_loader, tree).
     """
     ds = InsectDataset(manifest_path, image_root, tree=tree, transform=transform)
-    train_idx, val_idx = stratified_split_indices(
-        ds.df["species"].to_list(), val_fraction, seed
-    )
+    species = ds.df["species"].to_list()
+
+    groups: list[str] | None = None
+    if group_column and group_column in ds.df.columns:
+        raw = ds.df[group_column].to_list()
+        if any(v not in (None, "") for v in raw):
+            groups = [
+                str(v) if v not in (None, "") else f"__row_{i}"
+                for i, v in enumerate(raw)
+            ]
+    if groups is None:
+        train_idx, val_idx = stratified_split_indices(species, val_fraction, seed)
+    else:
+        train_idx, val_idx = grouped_split_indices(
+            species, groups, val_fraction, seed
+        )
 
     # Two dataset views share the manifest/tree but carry different transforms.
     train_view = copy.copy(ds)
@@ -192,13 +275,24 @@ def build_dataloaders(
     train_ds = Subset(train_view, train_idx)
     val_ds = Subset(val_view, val_idx)
 
-    train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True,
-        num_workers=num_workers, collate_fn=_collate,
+    train_kwargs: dict = {
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "collate_fn": _collate,
         # Never drop the only batch: with fewer samples than batch_size,
         # drop_last=True would yield an empty loader and train nothing.
-        drop_last=len(train_ds) > batch_size,
-    )
+        "drop_last": len(train_ds) > batch_size,
+    }
+    if class_balanced:
+        weights = _class_balanced_weights(species, train_idx, class_balance_power)
+        generator = torch.Generator().manual_seed(seed)
+        train_kwargs["sampler"] = WeightedRandomSampler(
+            weights, num_samples=len(train_idx), replacement=True,
+            generator=generator,
+        )
+    else:
+        train_kwargs["shuffle"] = True
+    train_loader = DataLoader(train_ds, **train_kwargs)
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
         num_workers=num_workers, collate_fn=_collate,

@@ -81,6 +81,10 @@ class FeatureDistillationLoss(nn.Module):
         return F.mse_loss(projected, teacher)
 
 
+CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
 def load_bioclip_teacher(pretrained: str = "imageomics/bioclip",
                          device: str | torch.device = "cpu") -> nn.Module:
     """Load a frozen BioCLIP image encoder as a distillation teacher.
@@ -88,9 +92,9 @@ def load_bioclip_teacher(pretrained: str = "imageomics/bioclip",
     Requires the optional ``transformers`` + ``torch`` dependencies:
         pip install transformers
 
-    The returned module maps images to a contrastive embedding space; use its
-    visual projection output as the teacher signal. Adjust the attribute path
-    if you swap in a different BioCLIP checkpoint.
+    The returned module maps ``[0, 1]`` images to a contrastive embedding
+    space; it owns CLIP resize + normalization so the trainer can pass the
+    same tensors it gives the student.
     """
     try:
         from transformers import AutoModel
@@ -102,19 +106,48 @@ def load_bioclip_teacher(pretrained: str = "imageomics/bioclip",
     model.eval().to(device)
     for p in model.parameters():
         p.requires_grad_(False)
-    return BioCLIPWrapper(model)
+
+    mean, std, image_size = CLIP_MEAN, CLIP_STD, 224
+    try:  # use the checkpoint's processor when available
+        from transformers import AutoImageProcessor
+
+        proc = AutoImageProcessor.from_pretrained(pretrained)
+        mean = tuple(getattr(proc, "image_mean", mean))
+        std = tuple(getattr(proc, "image_std", std))
+        crop = getattr(proc, "crop_size", None) or getattr(proc, "size", None)
+        if isinstance(crop, dict):
+            image_size = int(
+                crop.get("height") or crop.get("shortest_edge") or image_size
+            )
+        elif isinstance(crop, int):
+            image_size = crop
+    except Exception:  # noqa: BLE001 - processor is optional/best-effort
+        pass
+    return BioCLIPWrapper(
+        model, mean=mean, std=std, image_size=image_size
+    )
 
 
 class BioCLIPWrapper(nn.Module):
-    """Expose BioCLIP's pooled visual embedding as (B, D) teacher logits proxy.
+    """Expose BioCLIP's pooled visual embedding as (B, D) teacher features.
 
     Adapts to common BioCLIP HF layouts (``vision_model`` / ``model.vision_model``
-    / direct ``get_image_features``).
+    / direct ``get_image_features``) and applies the CLIP preprocessing that
+    those models expect.
     """
 
-    def __init__(self, model: nn.Module):
+    def __init__(
+        self,
+        model: nn.Module,
+        mean: tuple[float, ...] = CLIP_MEAN,
+        std: tuple[float, ...] = CLIP_STD,
+        image_size: int = 224,
+    ):
         super().__init__()
         self.model = model
+        self.image_size = int(image_size)
+        self.register_buffer("input_mean", torch.tensor(mean).view(1, 3, 1, 1))
+        self.register_buffer("input_std", torch.tensor(std).view(1, 3, 1, 1))
 
     def _features(self, pixel_values: torch.Tensor) -> torch.Tensor:
         m = self.model
@@ -128,4 +161,11 @@ class BioCLIPWrapper(nn.Module):
 
     @torch.no_grad()
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        return self._features(pixel_values)
+        if pixel_values.shape[-2:] != (self.image_size, self.image_size):
+            pixel_values = F.interpolate(
+                pixel_values, size=(self.image_size, self.image_size),
+                mode="bicubic", align_corners=False, antialias=True,
+            )
+        return self._features(
+            (pixel_values - self.input_mean) / self.input_std
+        )

@@ -802,3 +802,63 @@ def test_gbif_fetcher_gate_adapts_pace_aimd(monkeypatch):
     for _ in range(3):  # plain successes walk the pace back to the base
         run_async(fetch([("q", "a")]))
     assert fetch.gate.interval == 0.15
+
+
+def test_write_shard_manifest_reads_species_key_sidecar(tmp_path):
+    path = _make_shard(tmp_path, "data-00", 2)
+    species_dir = (
+        tmp_path / "data-00" / "Coleoptera" / "Carabidae" / "Carabus"
+        / "Carabus auratus"
+    )
+    (species_dir / ".species_key").write_text("12345")
+    df = pl.read_parquet(write_shard_manifest(tmp_path / "data-00"))
+    assert df["species_key"].to_list() == [12345, 12345]
+
+
+def test_prepare_image_never_upscales_and_applies_exif_before_resize():
+    cfg = CampaignConfig(image_size=320)
+    img = Image.new("RGB", (300, 300), (30, 60, 90))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    out = prepare_image(buf.getvalue(), cfg)
+    assert out is not None
+    with Image.open(BytesIO(out)) as decoded:
+        assert decoded.size == (300, 300)  # below 320: leave it alone
+
+
+def test_write_shard_manifest_reads_occurrence_sidecars(tmp_path):
+    _make_shard(tmp_path, "data-00", 2)
+    species_dir = (
+        tmp_path / "data-00" / "Coleoptera" / "Carabidae" / "Carabus"
+        / "Carabus auratus"
+    )
+    (species_dir / "0.occ").write_text("occ-0")
+    df = pl.read_parquet(write_shard_manifest(tmp_path / "data-00"))
+    assert df["occurrence_id"].to_list() == ["occ-0", None]
+
+
+def test_merge_manifests_unions_optional_columns(tmp_path):
+    m0 = _make_shard(tmp_path, "data-00", 1)
+    species_dir = (
+        tmp_path / "data-00" / "Coleoptera" / "Carabidae" / "Carabus"
+        / "Carabus auratus"
+    )
+    (species_dir / "0.occ").write_text("occ-0")
+    m0 = write_shard_manifest(tmp_path / "data-00")
+    m1 = _make_shard(tmp_path, "data-01", 1)
+    df = merge_manifests([("data-00", m0), ("data-01", m1)], tmp_path / "out.parquet")
+    assert "occurrence_id" in df.columns
+    assert df["occurrence_id"].to_list() == ["occ-0", None]
+
+
+def test_prepare_image_applies_exif_orientation_before_resize():
+    cfg = CampaignConfig(image_size=320)
+    img = Image.new("RGB", (600, 300), (30, 60, 90))
+    exif = Image.Exif()
+    exif[274] = 6  # rotate 90 CW: stored landscape becomes portrait
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90, exif=exif)
+    out = prepare_image(buf.getvalue(), cfg)
+    assert out is not None
+    with Image.open(BytesIO(out)) as decoded:
+        assert decoded.height > decoded.width

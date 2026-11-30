@@ -46,13 +46,15 @@ flowchart TD
 ```
 
 Each head only discriminates between the children of one parent node, so
-sub-problems stay small and edge-friendly, while the shared trunk keeps the
-model to ~4M backbone parameters regardless of species count (at 40k species
-the whole cascade is ~60M parameters, versus ~185B for a backbone per parent).
-A confidence/entropy check at every level lets the pipeline stop early and
-return the deepest *certain* taxon instead of guessing — the `-.-` edges above
-are the fallback paths (Top-2 order routing and early rejection) that make the
-cascade robust to a wrong first guess.
+sub-problems stay small and edge-friendly. The production configuration uses a
+0.75× MobileNetV4-Medium trunk (~22.7M parameters) and a 256-d per-level
+projection: at 40k species the whole cascade is ~38M parameters, versus ~185B
+for a backbone per parent. The trunk owns ImageNet normalization and GeM
+pooling, and inference uses a width-3 beam at every level (not only on the
+order), so a wrong early parent can still be recovered. A confidence check at
+every level returns the deepest *certain* taxon instead of guessing; the
+thresholds are calibrated on validation for a target precision rather than
+hand-picked.
 
 ## Repository layout
 
@@ -157,25 +159,40 @@ from src.training import CombinedTaxonomicLoss, build_dataloaders
 from src.export import export_moe
 
 tree = TaxonomyTree.load("taxonomy.json")
-model = HierarchicalMoE(tree, backbone_name="mnv4_small",
-                        tau_order=0.85, tau_levels=(0.85, 0.80, 0.70, 0.50))
+model = HierarchicalMoE(
+    tree, backbone_name="mnv4_medium", width_mult=0.75,
+    head_dim=256, pooling="gem", beam_width=3,
+    tau_order=0.85, tau_levels=(0.85, 0.80, 0.70, 0.50),
+)
 res = model.route(image_tensor)      # inference on one image
 print(res.describe())                # deepest certain taxon + confidence
 ```
 
 ## Key ideas from the engineering plan
 
-- **Hierarchical loss** — per-level weighted CE so an *order* mistake costs far
-  more than a *species* mistake, plus a **taxonomic cost-matrix** penalty driven
-  by tree distance (LCA depth) between predicted and true species.
-- **Focal loss** on genus/species to survive the long-tail distribution.
-- **Top-K order routing + per-level rejection** to avoid cascade errors and to
-  report "Genus certain, species uncertain" style fallbacks.
+- **Hierarchical loss** — per-level weighted CE plus a **taxonomic cost-matrix**
+  penalty driven by tree distance (LCA depth) between predicted and true
+  species. The default weights are `(2, 2, 2, 1)`, not the old order-heavy
+  `(8, 4, 2, 1)`; tune them on validation.
+- **Focal loss** on genus/species to survive the long-tail distribution, with a
+  species-balanced sampler available in `build_dataloaders`.
+- **Beam search at every level + per-level rejection** to recover from an
+  uncertain parent and report "Genus certain, species uncertain" fallbacks.
+- **Post-hoc calibration** (`src.training.calibration`): per-level temperature
+  scaling and thresholds selected for a target precision, with energy scores
+  for open-set rejection.
+- **Preprocessing inside the trunk** — ImageNet mean/std and GeM pooling are
+  part of the exported graph, so training and Android cannot drift.
+- **Occurrence-grouped validation splits** — near-duplicate GBIF images from
+  one occurrence never straddle train/val.
 - **DuckDB + Uber H3** for world-scale, RAM-safe occurrence cleaning and spatial
   outlier (mislabelled / lab specimen) removal.
 - **Feature distillation** from BioCLIP or any teacher that returns embeddings
-  (`FeatureDistillationLoss`, optional, needs `transformers` + GPU).
-- **INT8 PTQ + TFLite** for NNAPI/Hexagon on-device inference.
+  (`FeatureDistillationLoss`, optional, needs `transformers` + GPU). The
+  BioCLIP wrapper owns CLIP resize/normalization.
+- **INT8 PTQ + TFLite** for NNAPI/Hexagon on-device inference; the export
+  manifest carries preprocessing, routing thresholds, beam width and taxonomy
+  hash.
 
 ## Dataset
 

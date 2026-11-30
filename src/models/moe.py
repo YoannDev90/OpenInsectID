@@ -94,12 +94,21 @@ class HierarchicalMoE(nn.Module):
         top_k_orders: int = 2,
         head_dim: int | None = None,
         head_dropout: float = 0.0,
+        beam_width: int = 3,
+        pooling: str = "gem",
+        backbone_kwargs: dict | None = None,
     ):
         super().__init__()
         self.tree = tree
         self.tau_order = tau_order
         self.tau_levels = tuple(tau_levels)
         self.top_k_orders = top_k_orders
+        self.beam_width = max(1, int(beam_width))
+        self.backbone_name = backbone_name
+        self.width_mult = width_mult
+        self.head_dim = head_dim
+        self.pooling = pooling
+        self.backbone_kwargs = dict(backbone_kwargs or {})
 
         # Global label spaces (order -> family -> genus -> species). Children
         # of one parent are contiguous, matching CascadeHeads' ranges.
@@ -124,7 +133,12 @@ class HierarchicalMoE(nn.Module):
         self.n_species = len(self.species_names)
 
         # ONE trunk for the whole cascade (was: one full backbone per parent).
-        self.trunk = build_backbone(backbone_name, width_mult=width_mult)
+        trunk_kwargs = dict(self.backbone_kwargs)
+        if not backbone_name.startswith("timm:"):
+            trunk_kwargs.setdefault("pooling", pooling)
+        self.trunk = build_backbone(
+            backbone_name, width_mult=width_mult, **trunk_kwargs
+        )
         self.heads = CascadeHeads(
             feature_dim=self.trunk.out_channels,
             sizes={
@@ -147,6 +161,34 @@ class HierarchicalMoE(nn.Module):
             "family": {name: i for i, name in enumerate(self.family_names)},
             "genus": {name: i for i, name in enumerate(self.genus_names)},
             "species": {name: i for i, name in enumerate(self.species_names)},
+        }
+
+    def config(self) -> dict:
+        """Constructor arguments needed to rebuild this exact architecture."""
+        return {
+            "backbone_name": self.backbone_name,
+            "width_mult": self.width_mult,
+            "tau_order": self.tau_order,
+            "tau_levels": list(self.tau_levels),
+            "top_k_orders": self.top_k_orders,
+            "head_dim": self.head_dim,
+            "head_dropout": self.heads.dropout.p if hasattr(self.heads.dropout, "p") else 0.0,
+            "beam_width": self.beam_width,
+            "pooling": self.pooling,
+            "backbone_kwargs": self.backbone_kwargs,
+        }
+
+    def preprocessing(self) -> dict:
+        """Image preprocessing embedded in the exported trunk."""
+        trunk = self.trunk
+        mean = getattr(trunk, "input_mean", None)
+        std = getattr(trunk, "input_std", None)
+        return {
+            "input_range": [0.0, 1.0],
+            "color": "RGB",
+            "resize": "resize_center_crop",
+            "mean": mean.flatten().tolist() if mean is not None else None,
+            "std": std.flatten().tolist() if std is not None else None,
         }
 
     # --------------------------------------------------------------- training
@@ -222,8 +264,15 @@ class HierarchicalMoE(nn.Module):
         tau_order: float | None = None,
         tau_levels: tuple[float, ...] | None = None,
         top_k_orders: int | None = None,
+        beam_width: int | None = None,
     ) -> CascadeResult:
-        """Route a single image (1,3,H,W) through the cascade."""
+        """Route a single image (1,3,H,W) through the cascade.
+
+        Beam search runs at every level, not only on the order. The trunk is
+        shared and lower-level heads are sliced, so a width-3 beam costs a few
+        extra small matmuls instead of extra backbone passes. This is what
+        lets a wrong early parent be recovered later.
+        """
         if x.dim() == 4:
             if x.size(0) != 1:
                 raise ValueError("route() expects a single image; use forward() for batches")
@@ -231,95 +280,123 @@ class HierarchicalMoE(nn.Module):
             x = x.unsqueeze(0)
         tau_order = self.tau_order if tau_order is None else tau_order
         tau = self.tau_levels if tau_levels is None else tuple(tau_levels)
-        k = self.top_k_orders if top_k_orders is None else top_k_orders
+        k = self.top_k_orders if top_k_orders is None else int(top_k_orders)
+        bw = self.beam_width if beam_width is None else max(1, int(beam_width))
 
-        # One trunk pass: every level (and every Top-K candidate branch) reuses
-        # the same features.
+        # One trunk pass: every beam path reuses the same features.
         z = self.features(x)
 
         if self.heads.order is not None:
-            order_probs = torch.softmax(self.heads.order_logits(z), dim=-1)[0]
-            dec = topk_with_threshold(order_probs, tau_order, k)
+            order_logits = self.heads.order_logits(z)
+            order_probs = torch.softmax(
+                order_logits / max(self.heads.temperature("order"), 1e-6), dim=-1
+            )[0]
+            dec = topk_with_threshold(order_probs, tau_order, max(k, bw))
             ambiguous = (not dec.confident) and k > 1
-            n_candidates = k if ambiguous else 1
+            # Explore more than the old top-k only when the beam asks for it;
+            # keep top_k_orders as a minimum when the order is ambiguous.
+            n_candidates = min(
+                max(bw, k if ambiguous else 1), self.n_orders
+            )
             candidates = list(
                 zip(dec.indices[:n_candidates], dec.probs[:n_candidates])
             )
         else:
             # Single order: pass through with certainty (prob 1.0, entropy 0).
             order_probs = torch.ones(1, device=x.device)
-            candidates = [(0, 1.0)]
+            candidates = [(torch.tensor(0, device=x.device), 1.0)]
             ambiguous = False
 
-        best: CascadeResult | None = None
+        terminals: list[CascadeResult] = []
+        beam: list[CascadeResult] = []
         for order_idx, order_p in candidates:
-            res = self._descend(z, int(order_idx), float(order_p), order_probs, tau)
-            res.ambiguous_orders = ambiguous
-            if best is None or res.joint_prob > best.joint_prob:
-                best = res
-        return best  # type: ignore[return-value]
-
-    def _descend(
-        self,
-        z: torch.Tensor,
-        order_idx: int,
-        order_p: float,
-        order_probs: torch.Tensor,
-        tau: tuple[float, ...],
-    ) -> CascadeResult:
-        order_name = self.order_names[order_idx]
-        res = CascadeResult(joint_prob=order_p)
-        res.path.append(
-            LevelPrediction(
-                "order", order_idx, order_name, order_p,
-                prediction_entropy(order_probs), order_p >= tau[0],
+            res = CascadeResult(joint_prob=float(order_p))
+            idx = int(order_idx)
+            pred = LevelPrediction(
+                "order", idx, self.order_names[idx], float(order_p),
+                prediction_entropy(order_probs), float(order_p) >= tau[0],
             )
-        )
-        if not res.path[-1].accepted:
-            res.stop_level = "order"
-            return res
+            res.path.append(pred)
+            if pred.accepted:
+                beam.append(res)
+            else:
+                res.stop_level = "order"
+                terminals.append(res)
 
-        joint = order_p
+        if not beam:
+            return self._best_terminal(terminals, ambiguous)
+
         # Descend: at each level the parent is the accepted child's *global*
         # index (heads' ranges are indexed by global parent index).
-        parent_idx = order_idx
         for level, tau_level in (
             ("family", tau[1]),
             ("genus", tau[2]),
             ("species", tau[3]),
         ):
-            start, end = self.heads.child_range(level, parent_idx)
-            if end - start == 1:
-                # Single child: deterministic pass-through (prob 1.0).
-                child_idx = start
-                child_name = getattr(self, f"{level}_names")[child_idx]
-                res.path.append(
-                    LevelPrediction(level, child_idx, child_name, 1.0, 0.0, True)
+            next_beam: list[CascadeResult] = []
+            for res in beam:
+                parent_idx = res.path[-1].index
+                start, end = self.heads.child_range(level, parent_idx)
+                if end - start == 1:
+                    # Single child: deterministic pass-through (prob 1.0).
+                    child = LevelPrediction(
+                        level, start, getattr(self, f"{level}_names")[start],
+                        1.0, 0.0, True,
+                    )
+                    nxt = self._clone_result(res)
+                    nxt.path.append(child)
+                    next_beam.append(nxt)
+                    continue
+                logits = self.heads.child_logits(z, level, parent_idx)[0]
+                probs = torch.softmax(
+                    logits / max(self.heads.temperature(level), 1e-6), dim=-1
                 )
-                parent_idx = child_idx
-                continue
-            logits = self.heads.child_logits(z, level, parent_idx)  # (1, n_children)
-            probs = torch.softmax(logits, dim=-1)[0]
-            child_idx_local = int(probs.argmax())
-            child_p = float(probs[child_idx_local])
-            child_idx = start + child_idx_local
-            child_name = getattr(self, f"{level}_names")[child_idx]
-            accepted = child_p >= tau_level
-            res.path.append(
-                LevelPrediction(
-                    level, child_idx, child_name, child_p,
-                    prediction_entropy(probs), accepted,
-                )
-            )
-            if not accepted:
-                res.stop_level = level
-                return res
-            joint *= child_p
-            parent_idx = child_idx
+                k_children = min(bw, probs.numel())
+                top_p, top_i = probs.topk(k_children)
+                for child_p, child_local in zip(top_p.tolist(), top_i.tolist()):
+                    child_idx = start + int(child_local)
+                    accepted = child_p >= tau_level
+                    child = LevelPrediction(
+                        level, child_idx, getattr(self, f"{level}_names")[child_idx],
+                        float(child_p), prediction_entropy(probs), accepted,
+                    )
+                    nxt = self._clone_result(res)
+                    nxt.path.append(child)
+                    if accepted:
+                        nxt.joint_prob = res.joint_prob * float(child_p)
+                        next_beam.append(nxt)
+                    else:
+                        nxt.stop_level = level
+                        terminals.append(nxt)
+            if not next_beam:
+                return self._best_terminal(terminals, ambiguous)
+            next_beam.sort(key=lambda r: (r.joint_prob, len(r.path)), reverse=True)
+            beam = next_beam[:bw]
 
-        res.complete = True
-        res.joint_prob = joint
-        return res
+        for res in beam:
+            res.complete = True
+            terminals.append(res)
+        return self._best_terminal(terminals, ambiguous)
+
+    @staticmethod
+    def _clone_result(res: CascadeResult) -> CascadeResult:
+        return CascadeResult(
+            path=list(res.path),
+            complete=res.complete,
+            stop_level=res.stop_level,
+            ambiguous_orders=res.ambiguous_orders,
+            joint_prob=res.joint_prob,
+        )
+
+    @staticmethod
+    def _best_terminal(
+        terminals: list[CascadeResult], ambiguous: bool
+    ) -> CascadeResult:
+        if not terminals:
+            raise RuntimeError("route() produced no candidate path")
+        best = max(terminals, key=lambda r: (r.joint_prob, len(r.path)))
+        best.ambiguous_orders = ambiguous
+        return best
 
     # ----------------------------------------------------------------- export
 

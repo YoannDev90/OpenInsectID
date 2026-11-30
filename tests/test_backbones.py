@@ -101,3 +101,61 @@ def test_timm_backbone_returns_pooled_features(monkeypatch):
     assert captured["num_classes"] == 0
     assert bb.out_channels == 7
     assert bb(torch.randn(2, 3, 32, 32)).shape == (2, 7)
+
+
+def test_backbone_embeds_imagenet_normalization():
+    bb = build_backbone("mnv4_small", width_mult=0.25)
+    assert bb.input_mean.shape == (1, 3, 1, 1)
+    assert bb.input_std.shape == (1, 3, 1, 1)
+    assert bb.pool is not None  # GeM by default
+
+
+def test_backbone_avg_pooling_is_selectable():
+    bb = build_backbone("mnv4_small", width_mult=0.25, pooling="avg")
+    assert bb.pool is None
+    assert bb(torch.randn(1, 3, 64, 64)).shape == (1, bb.out_channels)
+
+
+def test_timm_wrapper_normalizes_inside_the_graph(monkeypatch):
+    import sys
+    import types
+
+    class FakeTimm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_features = 12
+            self.seen = None
+
+        def forward(self, x):
+            self.seen = x
+            return x.mean((2, 3))
+
+    fake = FakeTimm()
+
+    def create_model(name, pretrained=False, **kwargs):
+        assert kwargs["num_classes"] == 0
+        return fake
+
+    fake_timm = types.SimpleNamespace(
+        create_model=create_model,
+        data=types.SimpleNamespace(
+            resolve_model_data_config=lambda model: {
+                "mean": (0.5, 0.5, 0.5), "std": (0.5, 0.5, 0.5)
+            }
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "timm", fake_timm)
+
+    from src.models.backbones import TimmBackbone
+
+    bb = TimmBackbone("fake")
+    x = torch.ones((1, 3, 8, 8))  # [0,1] contract, like the dataset
+    bb(x)
+    # (1 - 0.5) / 0.5 = 1.0: the wrapper applied its data-config recipe.
+    assert fake.seen.max() < 2.0 and fake.seen.min() > 0.0
+
+    # build_backbone must not forward native-only options to timm.
+    from src.models.backbones import build_backbone
+
+    built = build_backbone("timm:fake", width_mult=0.5, pooling="gem")
+    assert built.out_channels == 12

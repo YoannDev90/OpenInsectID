@@ -10,7 +10,7 @@ Section 5 of the plan:
 - ONNX -> TFLite conversion.
 """
 
-from .onnx_export import export_module, export_moe
+from .onnx_export import export_module, export_moe, export_head_matrices
 from .quantize import (
     quantize_dynamic_int8,
     quantize_static_int8,
@@ -20,6 +20,7 @@ from .quantize import (
 __all__ = [
     "export_module",
     "export_moe",
+    "export_head_matrices",
     "quantize_dynamic_int8",
     "quantize_static_int8",
     "TFLiteINT8Converter",

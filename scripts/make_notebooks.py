@@ -496,11 +496,13 @@ BUDGET_MIN = __BUDGET_MIN__    # wall-clock budget in minutes (0 = unlimited); o
                     # training stops cleanly with a checkpoint to resume from
 N_SHARDS = __N_SHARDS__    # data-NN shard datasets attached as image roots
 cfg = TrainConfig(
-    epochs=30, lr=1e-3, weight_decay=1e-4,
-    level_weights=(8.0, 4.0, 2.0, 1.0),   # order >> species
-    focal_gamma=2.0, focal_alpha=0.25,    # long-tail on genus/species
+    epochs=12, lr=1e-3, weight_decay=1e-4,
+    image_size=256,
+    level_weights=(2.0, 2.0, 2.0, 1.0),   # less order-heavy than 8/4/2/1
+    focal_gamma=2.0, focal_alpha=1.0,     # long-tail on genus/species
     lambda_cost=1.0,                      # taxonomic cost-matrix strength
-    mixup_alpha=0.4,
+    mixup_alpha=0.0,                      # fine-grained: off unless ablated
+    class_balanced=True, class_balance_power=0.5,
     distill_weight=0.5,                   # 0 disables feature distillation
     distill_mode="cosine",
     device=device,
@@ -554,10 +556,13 @@ print(f"manifest: {MANIFEST}")
 print(f"image roots: {len(IMAGE_ROOT) if isinstance(IMAGE_ROOT, dict) else 1}")
 
 train_loader, val_loader, tree = build_dataloaders(
-    MANIFEST, IMAGE_ROOT, batch_size=128,
+    MANIFEST, IMAGE_ROOT, batch_size=64,
     val_fraction=0.1, num_workers=2,
-    transform=train_transform(image_size=224),
-    val_transform=eval_transform(image_size=224), seed=42,
+    transform=train_transform(image_size=cfg.image_size),
+    val_transform=eval_transform(image_size=cfg.image_size), seed=42,
+    group_column="occurrence_id",
+    class_balanced=cfg.class_balanced,
+    class_balance_power=cfg.class_balance_power,
 )
 print("orders:", len(tree.orders), "species:", tree.num_species)
 '''
@@ -566,7 +571,9 @@ print("orders:", len(tree.orders), "species:", tree.num_species)
         code(
             '''\
 model = HierarchicalMoE(
-    tree, backbone_name="mnv4_small",
+    tree,
+    backbone_name="mnv4_medium", width_mult=0.75,
+    head_dim=256, pooling="gem", beam_width=3,
     tau_order=0.85, tau_levels=(0.85, 0.80, 0.70, 0.50),
 )
 n_params = sum(p.numel() for p in model.parameters())
@@ -635,9 +642,29 @@ print("epochs trained this run:", len(history["train"]))
         md("## Save checkpoints"),
         code(
             '''\
+import json
 from pathlib import Path
+from src.training import calibrate_model, save_calibration
+
 out = Path("checkpoints"); out.mkdir(exist_ok=True)
-torch.save(model.state_dict(), out / "moe_state.pt")
+
+# Calibrate on validation before freezing the artifact: per-level
+# temperatures + thresholds chosen for a target precision, not hand-picked.
+cal = calibrate_model(model, val_loader, target_precision=0.95, max_batches=8)
+model.calibration_report = cal.to_dict()
+save_calibration(cal, out / "calibration.json")
+print("calibration:", json.dumps(cal.to_dict(), indent=2))
+print("cascade eval:", trainer.evaluate_cascade(val_loader, max_samples=512))
+
+torch.save(
+    {
+        "model": model.state_dict(),
+        "model_config": model.config(),
+        "image_size": cfg.image_size,
+        "calibration": cal.to_dict(),
+    },
+    out / "moe_state.pt",
+)
 tree.save(out / "taxonomy.json")
 print("saved:", sorted(p.name for p in out.iterdir()))
 
@@ -755,10 +782,21 @@ CKPT = str(_ckpt_dir / "moe_state.pt")
 TAX = str(_ckpt_dir / "taxonomy.json")
 
 tree = TaxonomyTree.load(TAX)
-model = HierarchicalMoE(tree, backbone_name="mnv4_small")
-model.load_state_dict(torch.load(CKPT, map_location="cpu"))
+ckpt = torch.load(CKPT, map_location="cpu")
+legacy = not (isinstance(ckpt, dict) and "model" in ckpt)
+if not legacy:
+    model_config = ckpt.get("model_config") or {}
+    image_size = int(ckpt.get("image_size", 256))
+    state = ckpt["model"]
+else:  # legacy state_dict checkpoint (pre-normalization buffers)
+    model_config = {"backbone_name": "mnv4_small", "pooling": "avg"}
+    image_size = 224
+    state = ckpt
+model = HierarchicalMoE(tree, **model_config)
+model.load_state_dict(state, strict=not legacy)
 model.eval()
-print("loaded MoE:", model.n_orders, "orders /", model.n_species, "species")
+print("loaded MoE:", model.n_orders, "orders /", model.n_species, "species",
+      "| image", image_size)
 '''
         ),
         md("## Export per-module ONNX"),
@@ -770,7 +808,7 @@ from pathlib import Path
 # 5 modules: trunk (image -> features) + one head per level (features ->
 # global logits); manifest.json carries labels + child ranges for slicing.
 onnx_dir = Path("export/onnx"); onnx_dir.mkdir(parents=True, exist_ok=True)
-paths = export_moe(model, onnx_dir, image_size=224)
+paths = export_moe(model, onnx_dir, image_size=image_size)
 print(f"exported {len(paths)} modules -> {onnx_dir}")
 print("manifest:", (onnx_dir / "manifest.json").exists())
 '''
@@ -781,9 +819,27 @@ print("manifest:", (onnx_dir / "manifest.json").exists())
 from src.export import quantize_static_int8
 import torch
 
-# Calibration images: a representative batch from your validation set.
-# (Only the trunk consumes images; the heads consume the trunk's features.)
-calib = torch.randn(64, 3, 224, 224)
+# Calibration images: real validation images when the smoke dataset is
+# attached; random noise is only a last-resort local fallback.
+calib = None
+smoke = next(
+    (base / "open-insect-id-v2" for base in MOUNTS
+     if (base / "open-insect-id-v2" / "insectid_manifest.parquet").exists()),
+    None,
+)
+if smoke is not None:
+    from src.training import InsectDataset, eval_transform
+
+    ds = InsectDataset(
+        smoke / "insectid_manifest.parquet", smoke / "images",
+        transform=eval_transform(image_size=image_size),
+    )
+    n_calib = min(64, len(ds))
+    calib = torch.stack([ds[i]["image"] for i in range(n_calib)])
+    print(f"calibration images: {n_calib} from {smoke}")
+if calib is None:
+    print("WARNING: no calibration dataset attached; using random noise")
+    calib = torch.rand(64, 3, image_size, image_size)
 
 qdir = Path("export/onnx_int8"); qdir.mkdir(parents=True, exist_ok=True)
 module_name = "trunk"
@@ -828,19 +884,12 @@ logits, and no extra interpreters. Weights are exported per level as FP16.
         ),
         code(
             '''\
-import numpy as np
+from src.export import export_head_matrices
 
 heads_dir = Path("export/heads"); heads_dir.mkdir(parents=True, exist_ok=True)
-for level in ("order", "family", "genus", "species"):
-    head = getattr(model.heads, level)
-    if head is None:
-        continue  # single-order tree: no order head
-    np.savez(
-        heads_dir / f"head_{level}.npz",
-        weight=head.weight.detach().cpu().numpy().astype(np.float16),
-        bias=head.bias.detach().cpu().numpy().astype(np.float16),
-    )
-    print(f"head_{level}: W{tuple(head.weight.shape)} b{tuple(head.bias.shape)} -> fp16")
+head_paths = export_head_matrices(model, heads_dir)
+for level, path in head_paths.items():
+    print(f"head_{level}: {path.name} -> fp16 (projection included if enabled)")
 print("heads ->", heads_dir)
 '''
         ),
@@ -954,7 +1003,8 @@ def main():
             lambda: build_export_nb(),
             "Open Insect ID v2 - Export ONNX INT8 TFLite",
             False,
-            ["yoanndev90/open-insect-id-checkpoints"],
+            ["yoanndev90/open-insect-id-checkpoints",
+             "yoanndev90/open-insect-id-v2"],  # real calibration images
         ),
     }
 

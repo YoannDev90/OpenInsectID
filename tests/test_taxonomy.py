@@ -132,3 +132,28 @@ def test_dedupe_and_collision_safety():
     assert t.num_species == 2
     # Both Carabus variants resolve without clobbering.
     assert "Carabus auratus" in t.species_of(t.path("Carabus auratus")[2])
+
+
+def test_species_keys_are_preserved_and_hashed():
+    import polars as pl
+
+    df = pl.DataFrame({
+        "order": ["Coleoptera", "Lepidoptera"],
+        "family": ["Carabidae", "Nymphalidae"],
+        "genus": ["Carabus", "Vanessa"],
+        "species": ["Carabus auratus", "Vanessa atalanta"],
+        "species_key": [123, 456],
+    })
+    tree = TaxonomyTree.from_manifest(df)
+    assert tree.species_key("Carabus auratus") == 123
+    assert tree.species_keys() == {
+        "Carabus auratus": 123, "Vanessa atalanta": 456
+    }
+    restored = TaxonomyTree.from_dict(tree.to_dict())
+    assert restored.species_keys() == tree.species_keys()
+    assert restored.hash() == tree.hash()
+    # The key is part of the content hash: a remapped key changes it.
+    assert tree.hash() != TaxonomyTree(
+        [("Coleoptera", "Carabidae", "Carabus", "Carabus auratus")],
+        species_keys={"Carabus auratus": 999},
+    ).hash()

@@ -1,38 +1,50 @@
-# Hierarchical Vision MoE configuration
+# Hierarchical Vision Cascade configuration
 #
 # Reference defaults only: the package does not load this file yet. Keep it in
-# sync with TrainConfig / CombinedTaxonomicLoss if you change code defaults.
+# sync with TrainConfig / HierarchicalMoE / CombinedTaxonomicLoss if defaults
+# change.
 
 backbone:
-  # "mnv4_small" or "mnv4_medium" (MobileNetV4-style UIB stack)
-  name: mnv4_small
+  # "mnv4_small" or "mnv4_medium" (MobileNetV4-style UIB stack).
+  # 0.75 x medium gives a stronger feature extractor than small while keeping
+  # the exported model near 38M parameters with head_dim=256.
+  name: mnv4_medium
+  width_mult: 0.75
+  pooling: gem          # gem | avg; GeM keeps fine-grained spatial evidence
+  head_dim: 256         # per-level projection; null = full trunk width
 
 training:
-  image_size: 224
-  batch_size: 128
-  epochs: 30
+  image_size: 256
+  batch_size: 64
+  epochs: 12
   lr: 0.001
   weight_decay: 0.0001
+  # Fine-grained insects: Mixup/CutMix can create impossible morphologies.
+  # Off by default; enable only after an ablation.
+  mixup_alpha: 0.0
+  # Species-balanced sampler for the long tail.
+  class_balanced: true
+  class_balance_power: 0.5
   # Feature distillation from a teacher (BioCLIP or any embedding model).
   # 0 disables it; the teacher is passed to Trainer(teacher=...).
   distill_weight: 0.5
   distill_mode: cosine  # cosine | mse
 
 loss:
-  # Per-level weights w_k (order, family, genus, species).
-  # Higher weight on high-level errors (order >> species).
-  level_weights: [8.0, 4.0, 2.0, 1.0]
+  # Per-level weights w_k (order, family, genus, species). The old 8/4/2/1
+  # starved the species head; tune this on validation.
+  level_weights: [2.0, 2.0, 2.0, 1.0]
   # Taxonomic cost-matrix strength
   lambda_cost: 1.0
-  # Per-level loss types are fixed in CombinedTaxonomicLoss (focal on
-  # genus/species for the long tail); this file is reference documentation.
+  # Focal loss on genus/species for the long tail.
   focal_gamma: 2.0
-  focal_alpha: 0.25
+  focal_alpha: 1.0
 
 routing:
-  # Level-1 (order) confidence threshold: below it, keep Top-2 orders
+  # Starting points only: calibrate_model() replaces these with temperatures +
+  # thresholds selected for a target precision on validation.
   tau_order: 0.85
-  # Per-level acceptance thresholds (order, family, genus, species)
   tau_levels: [0.85, 0.80, 0.70, 0.50]
-  # Number of candidate orders when the router is unsure
   top_k_orders: 2
+  # Beam search at every level, not only on the order.
+  beam_width: 3

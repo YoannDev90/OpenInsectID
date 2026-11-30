@@ -29,6 +29,9 @@ class TrainTransform:
         rotation_deg: float = 20.0,
         blur_prob: float = 0.2,
         flip_prob: float = 0.5,
+        rrc_prob: float = 0.5,
+        rrc_scale: tuple[float, float] = (0.7, 1.0),
+        rrc_ratio: tuple[float, float] = (0.8, 1.25),
     ):
         self.image_size = image_size
         self.brightness = brightness
@@ -38,15 +41,23 @@ class TrainTransform:
         self.rotation_deg = rotation_deg
         self.blur_prob = blur_prob
         self.flip_prob = flip_prob
+        self.rrc_prob = rrc_prob
+        self.rrc_scale = rrc_scale
+        self.rrc_ratio = rrc_ratio
 
     def __call__(self, img: Image.Image) -> torch.Tensor:
         img = img.convert("RGB")
-        # Geometric: rotation + upscale-crop + optional flip.
+        # Geometric: rotation + random-resized-crop (or center crop) + flip.
         angle = random.uniform(-self.rotation_deg, self.rotation_deg)
         img = img.rotate(angle, resample=Image.BILINEAR, expand=False)
         if random.random() < self.flip_prob:
             img = ImageOps.mirror(img)
-        img = _resize_center_crop(img, self.image_size)
+        if self.rrc_prob > 0 and random.random() < self.rrc_prob:
+            img = _random_resized_crop(
+                img, self.image_size, self.rrc_scale, self.rrc_ratio
+            )
+        else:
+            img = _resize_center_crop(img, self.image_size)
         # Photometric jitter (natural light variation).
         img = ImageEnhance.Brightness(img).enhance(
             random.uniform(1 - self.brightness, 1 + self.brightness))
@@ -86,6 +97,29 @@ def _resize_center_crop(img: Image.Image, size: int) -> Image.Image:
     w, h = img.size
     left, top = (w - size) // 2, (h - size) // 2
     return img.crop((left, top, left + size, top + size))
+
+
+def _random_resized_crop(
+    img: Image.Image,
+    size: int,
+    scale: tuple[float, float],
+    ratio: tuple[float, float],
+) -> Image.Image:
+    """Random area crop resized to a square, clamped to the image bounds."""
+    w, h = img.size
+    area = w * h
+    for _ in range(10):
+        target = area * random.uniform(*scale)
+        aspect = random.uniform(*ratio)
+        cw = int(round((target * aspect) ** 0.5))
+        ch = int(round((target / aspect) ** 0.5))
+        if 0 < cw <= w and 0 < ch <= h:
+            left = random.randint(0, w - cw)
+            top = random.randint(0, h - ch)
+            return img.crop((left, top, left + cw, top + ch)).resize(
+                (size, size), Image.BILINEAR
+            )
+    return _resize_center_crop(img, size)
 
 
 def _shift_hue(img: Image.Image, shift: float) -> Image.Image:

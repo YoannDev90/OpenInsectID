@@ -52,17 +52,23 @@ class TrainConfig:
     lr: float = 1e-3
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
-    mixup_alpha: float = 0.4  # 0 disables
+    # Fine-grained insects: Mixup/CutMix often creates impossible morphologies.
+    # Keep it off by default; enable only after an ablation.
+    mixup_alpha: float = 0.0  # 0 disables
     mixup_prob: float = 0.5
-    level_weights: tuple = (8.0, 4.0, 2.0, 1.0)
+    # More balanced than the old (8,4,2,1), which could starve the species head.
+    level_weights: tuple = (2.0, 2.0, 2.0, 1.0)
     focal_gamma: float = 2.0
-    focal_alpha: float = 0.25
+    focal_alpha: float = 1.0
     lambda_cost: float = 1.0
     # Feature distillation from a frozen teacher (0 disables). The teacher must
     # return a (B, D) embedding tensor for the batch of images.
     distill_weight: float = 0.0
     distill_mode: str = "cosine"  # cosine | mse
     distill_image_size: int = 224
+    image_size: int = 256
+    class_balanced: bool = False
+    class_balance_power: float = 0.5
     use_amp: bool = True
     log_every: int = 50
     device: str = "cuda"
@@ -83,6 +89,11 @@ class EpochStats:
     acc_family: float = 0.0
     acc_genus: float = 0.0
     acc_species: float = 0.0
+    macro_order: float = 0.0
+    macro_family: float = 0.0
+    macro_genus: float = 0.0
+    macro_species: float = 0.0
+    top5_species: float = 0.0
     seconds: float = 0.0
     terms: dict = field(default_factory=dict)
 
@@ -184,6 +195,9 @@ class Trainer:
         torch.save(
             {
                 "model": self.model.state_dict(),
+                "model_config": self.model.config(),
+                "image_size": self.cfg.image_size,
+                "calibration": getattr(self.model, "calibration_report", None),
                 "optimizer": self.optimizer.state_dict(),
                 "scaler": self.scaler.state_dict(),
                 "distill": (
@@ -227,6 +241,8 @@ class Trainer:
             )
             self.start_epoch = 0
             return 0
+        if ckpt.get("calibration") is not None:
+            self.model.calibration_report = ckpt["calibration"]
         distill_state = ckpt.get("distill")
         if self.distill is not None and distill_state is not None:
             self.distill.load_state_dict(distill_state)
@@ -364,7 +380,9 @@ class Trainer:
                 history["val"].append(va)
                 msg += (f" | val loss={va.loss:.3f} "
                         f"ord={va.acc_order:.3f} fam={va.acc_family:.3f} "
-                        f"gen={va.acc_genus:.3f} sp={va.acc_species:.3f}")
+                        f"gen={va.acc_genus:.3f} sp={va.acc_species:.3f} "
+                        f"sp-macro={va.macro_species:.3f} "
+                        f"sp-top5={va.top5_species:.3f}")
             print(msg)
             for cb in callbacks:
                 cb(epoch, self.model, history)
@@ -398,7 +416,17 @@ class Trainer:
     def _run_epoch(self, loader: DataLoader, train: bool) -> EpochStats:
         self.model.train(train)
         stats = EpochStats()
-        n, correct, total = 0, {l: 0 for l in ("order", "family", "genus", "species")}, 0
+        levels = ("order", "family", "genus", "species")
+        n, correct, total = 0, {l: 0 for l in levels}, 0
+        sizes = {
+            "order": self.model.n_orders,
+            "family": self.model.n_families,
+            "genus": self.model.n_genera,
+            "species": self.model.n_species,
+        }
+        class_total = {l: torch.zeros(sizes[l], dtype=torch.long) for l in levels}
+        class_correct = {l: torch.zeros(sizes[l], dtype=torch.long) for l in levels}
+        top5_species = 0
         start = time.time()
         for batch in loader:
             images = batch["image"].to(self.device, non_blocking=True)
@@ -425,14 +453,80 @@ class Trainer:
             # trunk a second no-grad forward would re-run the whole backbone
             # per batch for metrics only.
             with torch.no_grad():
-                for lvl in correct:
-                    correct[lvl] += int((logits[lvl].argmax(-1) == targets[lvl]).sum())
+                for lvl in levels:
+                    valid = targets[lvl] != -100
+                    pred = logits[lvl].argmax(-1)
+                    correct[lvl] += int(((pred == targets[lvl]) & valid).sum())
+                    if not train:
+                        # Per-class metrics are only needed for validation;
+                        # bincount over a 40k species head on every training
+                        # batch would be pure overhead.
+                        t = targets[lvl][valid].detach().cpu()
+                        p = pred[valid].detach().cpu()
+                        class_total[lvl] += torch.bincount(t, minlength=sizes[lvl])
+                        class_correct[lvl] += torch.bincount(
+                            t[p == t], minlength=sizes[lvl]
+                        )
+                if not train:
+                    top = logits["species"].topk(
+                        min(5, logits["species"].size(-1)), dim=-1
+                    ).indices
+                    valid = targets["species"] != -100
+                    hit = (top == targets["species"].unsqueeze(-1)).any(-1)
+                    top5_species += int((hit & valid).sum())
         stats.seconds = time.time() - start
         stats.loss /= max(n, 1)
         for lvl, key in (("order", "acc_order"), ("family", "acc_family"),
                          ("genus", "acc_genus"), ("species", "acc_species")):
             setattr(stats, key, correct[lvl] / max(total, 1))
+            seen = class_total[lvl] > 0
+            stats.__dict__[key.replace("acc_", "macro_")] = (
+                float((class_correct[lvl][seen] / class_total[lvl][seen]).mean())
+                if bool(seen.any()) else 0.0
+            )
+        stats.top5_species = top5_species / max(total, 1) if not train else 0.0
         return stats
+
+    @torch.no_grad()
+    def evaluate_cascade(
+        self, loader: DataLoader, max_samples: int = 512
+    ) -> dict[str, float]:
+        """End-to-end cascade accuracy on a bounded validation subset.
+
+        Per-level accuracy can look good while the full path is wrong; this
+        runs ``model.route`` and checks the deepest validated level. Bounded
+        because route() is a per-image Python loop.
+        """
+        self.model.eval()
+        levels = ("order", "family", "genus", "species")
+        correct = {lvl: 0 for lvl in levels}
+        complete = 0
+        n = 0
+        for batch in loader:
+            images = batch["image"].to(self.device)
+            for i in range(images.size(0)):
+                if n >= max_samples:
+                    break
+                targets = {
+                    lvl: int(batch[f"target_{lvl}"][i]) for lvl in levels
+                }
+                if any(targets[lvl] < 0 for lvl in levels):
+                    continue  # unlabeled row: no cascade ground truth
+                res = self.model.route(images[i : i + 1])
+                validated = {p.level: p.name for p in res.validated_path}
+                for lvl in levels:
+                    truth = getattr(self.model, f"{lvl}_names")[targets[lvl]]
+                    correct[lvl] += int(validated.get(lvl) == truth)
+                complete += int(res.complete)
+                n += 1
+            if n >= max_samples:
+                break
+        denom = max(n, 1)
+        return {
+            "path": complete / denom,
+            **{lvl: correct[lvl] / denom for lvl in levels},
+            "n": float(n),
+        }
 
     def _set_lr(self, epoch: int):
         import math
