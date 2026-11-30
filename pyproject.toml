@@ -23,12 +23,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-export = ["onnx>=1.16", "onnxruntime>=1.18", "onnxscript>=0.1"]
+export = [
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+    "onnxscript>=0.1",
+    "torchao>=0.18",
+]
 test = [
     "pytest>=8.0",
     "onnx>=1.16",
     "onnxruntime>=1.18",
     "onnxscript>=0.1",
+    "torchao>=0.18",
 ]
 
 [tool.setuptools]

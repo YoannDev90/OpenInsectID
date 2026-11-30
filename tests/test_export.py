@@ -48,13 +48,33 @@ def test_onnx_graph_loads_and_runs(tmp_path, model):
 
 
 def test_dynamic_int8_quantizes_linear_heads(model):
+    pytest.importorskip("torchao")
     head = model.heads.species
     q = quantize_dynamic_int8(head)
     out = q(torch.randn(1, model.heads.feature_dim))
     assert out.shape == (1, model.n_species)
     assert any(
-        "quantized" in type(m).__module__ for m in q.modules()
+        isinstance(m, torch.nn.Linear)
+        and type(m.weight).__module__.startswith("torchao")
+        for m in q.modules()
     ), "no module was actually quantized"
+    # The input module must not be mutated.
+    assert not type(head.weight).__module__.startswith("torchao")
+
+
+def test_dynamic_int8_quantizes_nested_linears():
+    pytest.importorskip("torchao")
+    module = torch.nn.Sequential(
+        torch.nn.Linear(8, 4), torch.nn.ReLU(), torch.nn.Linear(4, 2)
+    )
+    q = quantize_dynamic_int8(module)
+    assert q(torch.randn(2, 8)).shape == (2, 2)
+    quantized = [
+        m for m in q.modules()
+        if isinstance(m, torch.nn.Linear)
+        and type(m.weight).__module__.startswith("torchao")
+    ]
+    assert len(quantized) == 2
 
 
 def test_dynamic_int8_rejects_conv_trunk(model):

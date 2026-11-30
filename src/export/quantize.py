@@ -1,8 +1,8 @@
 """INT8 quantization and TFLite conversion (section 5 of the plan).
 
 Two PTQ paths:
-- PyTorch dynamic INT8 (fast, weight-only, Linear layers only — use it on the
-  cascade heads, not the convolutional trunk).
+- torchao INT8 weight-only (fast, Linear layers only — use it on the cascade
+  heads, not the convolutional trunk).
 - ONNX Runtime static INT8 with a calibration set (full PTQ, activation +
   weight), which is the path that maps onto NNAPI/Hexagon DSP on-device.
 
@@ -24,27 +24,29 @@ import torch.nn as nn
 
 
 def quantize_dynamic_int8(module: nn.Module) -> nn.Module:
-    """PyTorch dynamic (weight-only) INT8 quantization of Linear layers.
+    """INT8 weight-only quantization of Linear layers via torchao.
 
-    PyTorch's dynamic quantization only supports Linear/LSTM-style modules, so
-    a convolutional trunk cannot be quantized this way. The cascade heads are
-    Linear and can be quantized; for the trunk use ``quantize_static_int8``.
-    Raises ``ValueError`` instead of silently returning an unchanged module.
+    torchao's eager ``quantize_`` API is the supported replacement for the
+    deprecated ``torch.ao.quantization.quantize_dynamic``. Only Linear layers
+    are quantized, so a convolutional trunk cannot use this path; for the
+    trunk use ``quantize_static_int8``. Raises ``ValueError`` instead of
+    silently returning an unchanged module.
     """
-    module = copy.deepcopy(module).eval().cpu()
     if not any(isinstance(m, nn.Linear) for m in module.modules()):
         raise ValueError(
             "quantize_dynamic_int8 only supports modules containing nn.Linear "
             "layers; use quantize_static_int8 for convolutional trunks"
         )
-    # quantize_dynamic swaps child modules; a bare Linear at the root would be
-    # returned unchanged. Wrap it, then unwrap the quantized result.
-    wrapped = isinstance(module, nn.Linear)
-    container = nn.Sequential(module) if wrapped else module
-    quantized = torch.ao.quantization.quantize_dynamic(
-        container, {nn.Linear}, dtype=torch.qint8
-    )
-    return quantized[0] if wrapped else quantized
+    try:
+        from torchao.quantization import Int8WeightOnlyConfig, quantize_
+    except ImportError as e:  # pragma: no cover - optional dependency
+        raise ImportError(
+            "Dynamic INT8 quantization requires 'torchao': pip install torchao"
+        ) from e
+
+    module = copy.deepcopy(module).eval().cpu()
+    quantize_(module, Int8WeightOnlyConfig(set_inductor_config=False))
+    return module
 
 
 def _load_onnx(path: str | Path):
