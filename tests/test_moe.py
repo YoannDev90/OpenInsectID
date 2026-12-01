@@ -310,6 +310,32 @@ def test_beam_width_recovers_a_wrong_order():
     assert res1.path[0].name == "B"
 
 
+def test_route_prefers_accepted_child_over_higher_joint_rejection():
+    """A rejected branch must not win just because it keeps the parent joint."""
+    tree = TaxonomyTree([
+        ("A", "F0", "G0", "S0"), ("A", "F1", "G1", "S1"),
+        ("B", "F2", "G2", "S2"), ("B", "F3", "G3", "S3"),
+    ])
+    m = HierarchicalMoE(
+        tree, backbone_name="mnv4_small", width_mult=0.25, head_dim=8,
+        tau_order=0.0, tau_levels=(0.0, 0.6, 0.0, 0.0),
+        top_k_orders=1, beam_width=1,
+    )
+    with torch.no_grad():
+        m.heads.order.weight.zero_()
+        m.heads.order.bias.copy_(torch.tensor([10.0, -10.0]))  # A, p ~= 1
+        m.heads.family.weight.zero_()
+        # A/F0 p=0.731 (accepted at 0.6), A/F1 p=0.269 (rejected).
+        m.heads.family.bias.copy_(torch.tensor([0.5, -0.5, 0.0, 0.0]))
+
+    res = m.route(torch.randn(1, 3, 224, 224))
+    assert res.complete
+    assert [p.level for p in res.validated_path] == [
+        "order", "family", "genus", "species"
+    ]
+    assert res.path[1].name == "F0" and res.path[1].accepted
+
+
 def test_config_roundtrip_rebuilds_identical_state_keys(tree):
     m = HierarchicalMoE(
         tree, backbone_name="mnv4_small", width_mult=0.25,

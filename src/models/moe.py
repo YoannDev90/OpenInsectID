@@ -394,7 +394,19 @@ class HierarchicalMoE(nn.Module):
     ) -> CascadeResult:
         if not terminals:
             raise RuntimeError("route() produced no candidate path")
-        best = max(terminals, key=lambda r: (r.joint_prob, len(r.path)))
+        # A rejected branch keeps its parent's joint probability, so sorting by
+        # joint alone always prefers "stop here" over an accepted child. Prefer
+        # the deepest validated path first, then the joint probability.
+        best = max(
+            terminals,
+            key=lambda r: (
+                len(r.validated_path),
+                r.complete,
+                r.stop_level is None,
+                r.joint_prob,
+                len(r.path),
+            ),
+        )
         best.ambiguous_orders = ambiguous
         return best
 
